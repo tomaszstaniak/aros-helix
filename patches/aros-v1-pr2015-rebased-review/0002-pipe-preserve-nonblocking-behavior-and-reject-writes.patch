@@ -1,0 +1,580 @@
+From 5a6a8dd302065051a786bb7c2a692b7ecdd9ad6d Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 15:21:19 +0100
+Subject: [PATCH 2/2] pipe: preserve nonblocking behavior and reject writes
+ without readers
+
+---
+ compiler/crt/posixc/fcntl.c                   |  17 ++-
+ compiler/crt/posixc/posixc.conf               |   2 +-
+ compiler/crt/posixc/read.c                    |   4 +-
+ compiler/crt/posixc/write.c                   |   4 +-
+ compiler/include/dos/pipe.h                   |  17 +++
+ .../test/crt/posixc/README.pipe-nonblock      |  12 ++
+ developer/debug/test/crt/posixc/mmakefile.src |   5 +
+ .../debug/test/crt/posixc/pipe_lock_read.c    |  89 ++++++++++++
+ .../debug/test/crt/posixc/pipe_nonblock.c     | 136 ++++++++++++++++++
+ workbench/fs/pipe/pipe-handler.c              |   5 +
+ workbench/fs/pipe/pipe-handler.h              |   1 +
+ workbench/fs/pipe/pipecreate.c                |   2 +
+ workbench/fs/pipe/pipedir.c                   |   1 +
+ workbench/fs/pipe/pipesched.c                 |  57 ++++++++
+ workbench/fs/pipe/pipesched.h                 |   1 +
+ 15 files changed, 349 insertions(+), 4 deletions(-)
+ create mode 100644 compiler/include/dos/pipe.h
+ create mode 100644 developer/debug/test/crt/posixc/README.pipe-nonblock
+ create mode 100644 developer/debug/test/crt/posixc/pipe_lock_read.c
+ create mode 100644 developer/debug/test/crt/posixc/pipe_nonblock.c
+
+diff --git a/compiler/crt/posixc/fcntl.c b/compiler/crt/posixc/fcntl.c
+index 93cf5333fd..fc126cc244 100644
+--- a/compiler/crt/posixc/fcntl.c
++++ b/compiler/crt/posixc/fcntl.c
+@@ -3,6 +3,8 @@
+ */
+ 
+ #include <proto/dos.h>
++#include <dos/dosextens.h>
++#include <dos/pipe.h>
+ 
+ #include <errno.h>
+ #include <stdarg.h>
+@@ -197,7 +199,20 @@
+             arg &= (O_NONBLOCK|O_APPEND|O_ASYNC);
+ 
+             __fcb_lock(desc->fcb);
+-            if (ChangeMode(CHANGE_FH, desc->fcb->handle, oldmode | __oflags2amode(arg)) == DOSTRUE)
++            /* Directory handles are FileLocks, not FileHandles. They have no
++               stream IO mode; retain status flags without sending a packet. */
++            if (desc->fcb->privflags & _FCB_ISDIR)
++            {
++                desc->fcb->flags &= ~(O_NONBLOCK|O_APPEND|O_ASYNC);
++                desc->fcb->flags |= arg;
++                __fcb_unlock(desc->fcb);
++                return 0;
++            }
++            struct FileHandle *fh = BADDR(desc->fcb->handle);
++            BOOL pipe_mode = fh && fh->fh_Type &&
++                DoPkt(fh->fh_Type, ACTION_PIPE_SET_NONBLOCK, fh->fh_Arg1,
++                      (arg & O_NONBLOCK) != 0, 0, 0, 0) == 1;
++            if (pipe_mode || ChangeMode(CHANGE_FH, desc->fcb->handle, oldmode | __oflags2amode(arg)) == DOSTRUE)
+             {
+                 desc->fcb->flags &= ~(O_NONBLOCK|O_APPEND|O_ASYNC);
+                 desc->fcb->flags |= arg;
+diff --git a/compiler/crt/posixc/posixc.conf b/compiler/crt/posixc/posixc.conf
+index 0f8714e7f2..d61c459b3b 100644
+--- a/compiler/crt/posixc/posixc.conf
++++ b/compiler/crt/posixc/posixc.conf
+@@ -1,5 +1,5 @@
+ ##begin config
+-version 0.42
++version 0.43
+ basename PosixC
+ libbasetypeextern struct PosixCBase
+ libbasetype struct PosixCIntBase
+diff --git a/compiler/crt/posixc/read.c b/compiler/crt/posixc/read.c
+index 37e8cb698a..989a5c4f7b 100644
+--- a/compiler/crt/posixc/read.c
++++ b/compiler/crt/posixc/read.c
+@@ -7,6 +7,7 @@
+ #include <errno.h>
+ #include <dos/dos.h>
+ #include <dos/dosextens.h>
++#include <dos/pipe.h>
+ #include <proto/exec.h>
+ #include <proto/dos.h>
+ #include <libraries/fd.h>
+@@ -81,7 +82,8 @@
+     cnt = __dos64_read (fdesc->fcb, buf, count);
+ 
+     if (cnt == -1)
+-        errno = __stdc_ioerr2errno (IoErr ());
++        errno = IoErr() == ERROR_PIPE_WOULD_BLOCK
++            ? EAGAIN : __stdc_ioerr2errno (IoErr ());
+ 
+     return cnt;
+ } /* read */
+diff --git a/compiler/crt/posixc/write.c b/compiler/crt/posixc/write.c
+index 90d8d82bca..f05763e63a 100644
+--- a/compiler/crt/posixc/write.c
++++ b/compiler/crt/posixc/write.c
+@@ -7,6 +7,7 @@
+ #include <errno.h>
+ #include <dos/dos.h>
+ #include <dos/dosextens.h>
++#include <dos/pipe.h>
+ #include <proto/exec.h>
+ #include <proto/dos.h>
+ #include <libraries/fd.h>
+@@ -73,7 +74,8 @@
+     cnt = __dos64_write (fdesc->fcb, (void *)buf, count);
+ 
+     if (cnt == -1)
+-        errno = __stdc_ioerr2errno (IoErr ());
++        errno = IoErr() == ERROR_PIPE_WOULD_BLOCK
++            ? EAGAIN : __stdc_ioerr2errno (IoErr ());
+ 
+     return cnt;
+ } /* write */
+diff --git a/compiler/include/dos/pipe.h b/compiler/include/dos/pipe.h
+new file mode 100644
+index 0000000000..5a0d1d09ea
+--- /dev/null
++++ b/compiler/include/dos/pipe.h
+@@ -0,0 +1,17 @@
++#ifndef DOS_PIPE_H
++#define DOS_PIPE_H
++
++/* Readiness extensions Copyright (C) 2026 John KNIPPER <code@jkn.me>.
++ * Pipe nonblocking protocol adapted for POSIXC and both IO directions.
++ * SPDX-License-Identifier: APL-1.1
++ * Compatible with pomaros/aros-core 89db046157d415e98c05ca18316ca7ae63b07023.
++ * DoPkt(handler, action, fh_Arg1, enable, 0, 0, 0) returns 1 on success (0 on failure).
++ * An older handler returns ERROR_ACTION_NOT_KNOWN. Nonblocking reads/writes
++ * return available bytes immediately, zero for read EOF, or -1/PWOB when
++ * no progress is possible. Existing blocking handles retain their behavior.
++ */
++#define PIPE_ATOMIC_WRITE       512 /* matches POSIXC PIPE_BUF */
++#define ACTION_PIPE_SET_NONBLOCK 0x50534e42L
++#define ERROR_PIPE_WOULD_BLOCK   0x50574f42L
++
++#endif
+diff --git a/developer/debug/test/crt/posixc/README.pipe-nonblock b/developer/debug/test/crt/posixc/README.pipe-nonblock
+new file mode 100644
+index 0000000000..06a892d9ff
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/README.pipe-nonblock
+@@ -0,0 +1,12 @@
++Run pipe_nonblock and pipe_lock_read without arguments against posixc0.43 and
++the matching pipe-handler. Both use test.h and return zero on success.
++
++pipe_nonblock checks empty EAGAIN, partial reads while the writer remains open,
++full-buffer EAGAIN, small-write atomicity, progress after a read, shared mode
++across dup, EOF, toggling mode off and directory F_SETFL. pipe_lock_read checks
++that OpenFromLock initializes a recycled PIPEKEY in blocking mode.
++
++Existing blocking DOS behavior and tap output are retained; nonblocking tap
++writers are rejected. Protocol action/error identifiers match John KNIPPER's
++APL-1.1 implementation in pomaros/aros-core89db046157d415e98c05ca18316ca7ae63b07023.
++This does not implement forced process termination or editor timeout cleanup.
+diff --git a/developer/debug/test/crt/posixc/mmakefile.src b/developer/debug/test/crt/posixc/mmakefile.src
+index f79fba5156..2b05192455 100644
+--- a/developer/debug/test/crt/posixc/mmakefile.src
++++ b/developer/debug/test/crt/posixc/mmakefile.src
+@@ -24,6 +24,7 @@ POSIXCTESTFILES := \
+         open \
+         opendir \
+         pipe \
++        pipe_nonblock \
+         statfs \
+         strptime \
+         strtok_r \
+@@ -174,3 +175,7 @@ USER_CPPFLAGS := -D_GNU_SOURCE
+     progname=vfork_fd_thread files=vfork_fd_thread targetdir=$(EXEDIR) uselibs="pthread"
+ %build_prog mmake=test-crt-posixc-close-pipe-progress \
+     progname=close_pipe_progress files=close_pipe_progress targetdir=$(EXEDIR) uselibs="pthread"
++
++#MM- test-crt-posixc : test-crt-posixc-pipe-lock-read
++#MM test-crt-posixc-pipe-lock-read : includes linklibs
++%build_prog mmake=test-crt-posixc-pipe-lock-read progname=pipe_lock_read files=pipe_lock_read targetdir=$(EXEDIR) uselibs="pthread"
+diff --git a/developer/debug/test/crt/posixc/pipe_lock_read.c b/developer/debug/test/crt/posixc/pipe_lock_read.c
+new file mode 100644
+index 0000000000..b22f93cd7c
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/pipe_lock_read.c
+@@ -0,0 +1,89 @@
++/* OpenFromLock must initialize its PIPEKEY in blocking mode. */
++#include <pthread.h>
++#include <stdatomic.h>
++#include <unistd.h>
++#include <stdio.h>
++#include <time.h>
++#include <dos/dosextens.h>
++#include <dos/pipe.h>
++#include <proto/dos.h>
++#include "test.h"
++
++static BPTR writer, seed, lock, reader;
++static pthread_t thread;
++static int started;
++static atomic_int written;
++
++static long now_ms(void)
++{
++    struct timespec now;
++
++    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
++        return -1;
++    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static void *produce(void *unused)
++{
++    (void)unused;
++    Write(writer, (APTR)"X", 1);
++    atomic_store(&written, 1);
++    Delay(15);
++    Close(writer);
++    writer = 0;
++    return NULL;
++}
++
++void cleanup(void)
++{
++    if (started)
++    {
++        pthread_join(thread, NULL);
++        started = 0;
++    }
++    if (reader) { Close(reader); reader = 0; }
++    if (seed) { Close(seed); seed = 0; }
++    if (lock) { UnLock(lock); lock = 0; }
++    if (writer) { Close(writer); writer = 0; }
++}
++
++int main(void)
++{
++    char name[80], data[64];
++    struct FileHandle *handle;
++    unsigned int polls;
++    LONG result;
++    long start, end;
++
++    snprintf(name, sizeof(name), "PIPE:lock-read-%ld", (long)getpid());
++    writer = Open((CONST_STRPTR)name, MODE_NEWFILE);
++    TEST(writer != 0);
++    /* Recycle a nonblocking key before exercising the third constructor. */
++    seed = Open((CONST_STRPTR)name, MODE_OLDFILE);
++    TEST(seed != 0);
++    handle = BADDR(seed);
++    TEST(DoPkt(handle->fh_Type, ACTION_PIPE_SET_NONBLOCK,
++        handle->fh_Arg1, 1, 0, 0, 0) == 1);
++    Close(seed);
++    seed = 0;
++    lock = Lock((CONST_STRPTR)name, SHARED_LOCK);
++    TEST(lock != 0);
++    reader = OpenFromLock(lock);
++    TEST(reader != 0);
++    lock = 0;
++    TEST(pthread_create(&thread, NULL, produce, NULL) == 0);
++    started = 1;
++    for (polls = 0; polls < 300 && !atomic_load(&written); ++polls)
++        Delay(1);
++    TEST(atomic_load(&written));
++    start = now_ms();
++    TEST(start >= 0);
++    result = Read(reader, data, sizeof(data));
++    end = now_ms();
++    cleanup();
++    printf("PIPE_LOCK_READ n=%ld byte=%d elapsed_ms=%ld\n",
++        (long)result, result > 0 ? data[0] : 0, end - start);
++    TEST(result == 1 && data[0] == 'X');
++    TEST(end >= start && end - start >= 200);
++    return OK;
++}
+diff --git a/developer/debug/test/crt/posixc/pipe_nonblock.c b/developer/debug/test/crt/posixc/pipe_nonblock.c
+new file mode 100644
+index 0000000000..40983ad3da
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/pipe_nonblock.c
+@@ -0,0 +1,136 @@
++/* Nonblocking pipe calls must return without leaving pending IO requests. */
++#define _GNU_SOURCE
++#include <unistd.h>
++#include <fcntl.h>
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#include <dirent.h>
++#include "test.h"
++
++static int channel[2] = {-1, -1};
++static int alias = -1;
++static DIR *directory;
++
++void cleanup(void)
++{
++    int i;
++
++    if (directory != NULL)
++    {
++        closedir(directory);
++        directory = NULL;
++    }
++    if (alias >= 0)
++    {
++        close(alias);
++        alias = -1;
++    }
++    for (i = 0; i < 2; ++i)
++    {
++        if (channel[i] >= 0)
++        {
++            close(channel[i]);
++            channel[i] = -1;
++        }
++    }
++}
++
++static int enable(int fd)
++{
++    int flags = fcntl(fd, F_GETFL);
++
++    return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++}
++
++static int again(ssize_t result, int saved_errno)
++{
++    return result == -1 && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK);
++}
++
++int main(void)
++{
++    char buffer[8192];
++    ssize_t result = 0;
++    int saved_errno = 0;
++    int total = 0;
++    int flags;
++    int fd;
++    unsigned int attempts;
++
++    memset(buffer, 'X', sizeof(buffer));
++    TEST(pipe(channel) == 0);
++    TEST(enable(channel[0]) == 0);
++    TEST(enable(channel[1]) == 0);
++    errno = 0;
++    result = read(channel[0], buffer, sizeof(buffer));
++    saved_errno = errno;
++    TEST(again(result, saved_errno));
++
++    alias = dup(channel[0]);
++    TEST(alias >= 0);
++    TEST((fcntl(alias, F_GETFL) & O_NONBLOCK) != 0);
++    TEST(write(channel[1], "X", 1) == 1);
++    TEST(read(alias, buffer, sizeof(buffer)) == 1);
++    TEST(buffer[0] == 'X');
++
++    for (attempts = 0; attempts < 4096; ++attempts)
++    {
++        errno = 0;
++        result = write(channel[1], buffer, sizeof(buffer));
++        saved_errno = errno;
++        if (again(result, saved_errno))
++            break;
++        TEST(result > 0);
++        total += result;
++    }
++    TEST(again(result, saved_errno));
++    TEST(total > 0);
++    TEST(read(channel[0], buffer, 1) == 1);
++    errno = 0;
++    result = write(channel[1], "YZ", 2);
++    saved_errno = errno;
++    TEST(again(result, saved_errno));
++    TEST(read(channel[0], buffer, sizeof(buffer)) > 0);
++    TEST(write(channel[1], "Y", 1) == 1);
++
++    for (attempts = 0; attempts < 4096; ++attempts)
++    {
++        errno = 0;
++        result = read(channel[0], buffer, sizeof(buffer));
++        saved_errno = errno;
++        if (result <= 0)
++            break;
++    }
++    TEST(again(result, saved_errno));
++    TEST(close(channel[1]) == 0);
++    channel[1] = -1;
++    TEST(read(alias, buffer, sizeof(buffer)) == 0);
++    flags = fcntl(alias, F_GETFL);
++    TEST(flags >= 0);
++    TEST(fcntl(alias, F_SETFL, flags & ~O_NONBLOCK) == 0);
++    TEST((fcntl(channel[0], F_GETFL) & O_NONBLOCK) == 0);
++    cleanup();
++
++    /* Match the blocking path: writes must fail after the reader closes. */
++    TEST(pipe(channel) == 0);
++    TEST(enable(channel[1]) == 0);
++    TEST(close(channel[0]) == 0);
++    channel[0] = -1;
++    errno = 0;
++    result = write(channel[1], "X", 1);
++    saved_errno = errno;
++    printf("closed_reader result=%ld errno=%d\n", (long)result, saved_errno);
++    TEST(result == -1);
++    cleanup();
++
++    directory = opendir("RAM:");
++    TEST(directory != NULL);
++    fd = dirfd(directory);
++    flags = fcntl(fd, F_GETFL);
++    TEST(flags >= 0);
++    TEST(fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0);
++    cleanup();
++    printf("PIPE_NONBLOCK_PASS capacity=%d\n", total);
++    return OK;
++}
+diff --git a/workbench/fs/pipe/pipe-handler.c b/workbench/fs/pipe/pipe-handler.c
+index 6bf7ac5dfc..ae3ff7f41b 100644
+--- a/workbench/fs/pipe/pipe-handler.c
++++ b/workbench/fs/pipe/pipe-handler.c
+@@ -39,6 +39,7 @@
+ #include   "pipecreate.h"
+ #include   "pipesched.h"
+ #include   "pipe-handler.h"
++#include <dos/pipe.h>
+ 
+ #if PIPEDIR
+ # include   "pipedir.h"
+@@ -261,6 +262,10 @@ LOOP:
+             ClosePipe (pkt);
+             break;
+ 
++          case ACTION_PIPE_SET_NONBLOCK:
++            PipeSetNonblock (pkt);
++            break;
++
+           case ACTION_READ:
+ #ifdef DEBUG
+   OS ("<<< Read packet received\n");
+diff --git a/workbench/fs/pipe/pipe-handler.h b/workbench/fs/pipe/pipe-handler.h
+index f193289b0e..67289ef442 100644
+--- a/workbench/fs/pipe/pipe-handler.h
++++ b/workbench/fs/pipe/pipe-handler.h
+@@ -110,6 +110,7 @@ typedef struct pipekey
+   { PIPEDATA  *pipe;
+     int       openmode;     /* Type field of original open request */
+     IOTYPE    iotype;       /* (somewhat redundant) see pipesched.h */
++    int       nonblock;     /* explicit per-open nonblocking IO */
+   }
+ PIPEKEY;
+ 
+diff --git a/workbench/fs/pipe/pipecreate.c b/workbench/fs/pipe/pipecreate.c
+index f8603b4a9c..fa8665405a 100644
+--- a/workbench/fs/pipe/pipecreate.c
++++ b/workbench/fs/pipe/pipecreate.c
+@@ -182,6 +182,7 @@ OPENMEMERR1:
+ 
+       pipekey->pipe=     pipe;
+       pipekey->openmode= openmode;
++      pipekey->nonblock= 0;
+ 
+       if (openmode == MODE_READONLY)
+         { pipekey->iotype= PIPEREAD;
+@@ -221,6 +222,7 @@ OPENMEMERR1:
+ 
+       pipekey->pipe=     pipe;
+       pipekey->openmode= openmode;
++      pipekey->nonblock= 0;
+ 
+       pkt->dp_Res2= ERROR_OBJECT_IN_USE;     /* in case of openmode error */
+ 
+diff --git a/workbench/fs/pipe/pipedir.c b/workbench/fs/pipe/pipedir.c
+index 29238e9dbe..f79eccbb19 100644
+--- a/workbench/fs/pipe/pipedir.c
++++ b/workbench/fs/pipe/pipedir.c
+@@ -199,6 +199,7 @@ struct DosPacket  *pkt;
+                   pipekey->pipe = pipe;
+                   pipekey->openmode = MODE_READONLY;
+                   pipekey->iotype = PIPEREAD;
++                  pipekey->nonblock = 0;
+                   pipe->flags |= OPEN_FOR_READ;
+                   pipe->flags &= ~READER_GONE;
+                   --pipe->lockct;     /* successful conversion consumes the lock */
+diff --git a/workbench/fs/pipe/pipesched.c b/workbench/fs/pipe/pipesched.c
+index 340158a4c4..9f5a411f04 100644
+--- a/workbench/fs/pipe/pipesched.c
++++ b/workbench/fs/pipe/pipesched.c
+@@ -21,6 +21,7 @@
+ #include   "pipecreate.h"
+ #include   "pipesched.h"
+ #include   "pipe-handler.h"
++#include <dos/pipe.h>
+ 
+ #if PIPEDIR
+ # include   "pipedir.h"
+@@ -104,6 +105,43 @@ SPIOEXIT:
+       return;
+     }
+ 
++  /* Nonblocking requests never enter a waiting list. Preserve the order of
++     older blocking requests and service readers/writers after making progress.
++     The per-handle protocol is based on John KNIPPER's APL-1.1 pipe extension;
++     both directions are handled here without changing legacy blocking reads. */
++  if (pipekey->nonblock)
++    { ULONG amt;
++      if (iotype == PIPEREAD)
++        { amt= FirstItem (&pipe->readerlist) ? 0 :
++               MoveFromPipebuf (pipe->buf, (BYTE *)pkt->dp_Arg2, (ULONG)pkt->dp_Arg3);
++          if (!amt && ((pipe->flags & OPEN_FOR_WRITE) || FirstItem (&pipe->writerlist)))
++            { pkt->dp_Res2= ERROR_PIPE_WOULD_BLOCK; goto SPIOEXIT; }
++        }
++      else
++        { if (pipe->flags & READER_GONE)
++            { pkt->dp_Res2= ERROR_OBJECT_NOT_FOUND; goto SPIOEXIT; }
++          if (pipe->tapfh)
++            { pkt->dp_Res2= ERROR_ACTION_NOT_KNOWN; goto SPIOEXIT; }
++          /* Preserve atomicity for writes up to POSIXC PIPE_BUF. */
++          ULONG freebytes= pipe->buf->full ? 0 :
++            (pipe->buf->head >= pipe->buf->tail
++              ? pipe->buf->len - pipe->buf->head + pipe->buf->tail
++              : pipe->buf->tail - pipe->buf->head);
++          if ((ULONG)pkt->dp_Arg3 <= PIPE_ATOMIC_WRITE &&
++              freebytes < (ULONG)pkt->dp_Arg3)
++            { pkt->dp_Res2= ERROR_PIPE_WOULD_BLOCK; goto SPIOEXIT; }
++          amt= FirstItem (&pipe->writerlist) ? 0 :
++               MoveToPipebuf (pipe->buf, (BYTE *)pkt->dp_Arg2, (ULONG)pkt->dp_Arg3);
++          if (!amt)
++            { pkt->dp_Res2= ERROR_PIPE_WOULD_BLOCK; goto SPIOEXIT; }
++        }
++      pkt->dp_Res1= amt;
++      pkt->dp_Res2= 0;
++      CheckWaiting (pipe);
++      QuickReplyPkt (pkt);
++      return;
++    }
++
+   if ((wd= (WAITINGDATA *) AllocMem (sizeof (WAITINGDATA), ALLOCMEM_FLAGS)) == NULL)
+     { pkt->dp_Res2= ERROR_NO_FREE_STORE;
+       goto SPIOEXIT;
+@@ -142,6 +180,25 @@ SPIOEXIT:
+ ** will be discarded.
+ */
+ 
++/* A tap can itself block on output, so reject nonblocking writers to taps.
++   A failed mode change must leave the old mode intact. */
++void PipeSetNonblock (struct DosPacket *pkt)
++{
++  PIPEKEY *key= (PIPEKEY *)pkt->dp_Arg1;
++  pkt->dp_Res1= DOSFALSE;
++  pkt->dp_Res2= ERROR_INVALID_LOCK;
++  if (key && key->pipe)
++    { if (pkt->dp_Arg2 && key->iotype != PIPEREAD && key->pipe->tapfh)
++        pkt->dp_Res2= ERROR_ACTION_NOT_KNOWN;
++      else
++        { key->nonblock= pkt->dp_Arg2 != 0;
++          pkt->dp_Res1= 1; /* PSNB protocol success, not DOS boolean -1 */
++          pkt->dp_Res2= 0;
++        }
++    }
++  QuickReplyPkt (pkt);
++}
++
+ void  CheckWaiting (pipe)
+ 
+ PIPEDATA  *pipe;
+diff --git a/workbench/fs/pipe/pipesched.h b/workbench/fs/pipe/pipesched.h
+index e89ac3b33c..34a9171090 100644
+--- a/workbench/fs/pipe/pipesched.h
++++ b/workbench/fs/pipe/pipesched.h
+@@ -48,6 +48,7 @@ typedef struct waitingdata
+ WAITINGDATA;
+ 
+ extern void              StartPipeIO    ( struct DosPacket *pkt, IOTYPE iotype );
++extern void              PipeSetNonblock ( struct DosPacket *pkt );
+ extern void              CheckWaiting   ( PIPEDATA *pipe );
+ extern struct DosPacket  *AllocPacket   ( struct MsgPort *ReplyPort );
+ extern void              FreePacket     ( struct DosPacket *pkt );
+-- 
+2.54.0 (Apple Git-157)
+

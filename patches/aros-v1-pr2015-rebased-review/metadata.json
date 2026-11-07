@@ -1,0 +1,15 @@
+{
+  "id": "aros-pr2015-rebased-review",
+  "upstream": "https://github.com/aros-development-team/AROS",
+  "base": "ff72af933af92968fb52075f8ca6c244b07b62a3",
+  "status": "upstream",
+  "checked_upstream": "ff72af933af92968fb52075f8ca6c244b07b62a3",
+  "checked_date": "2026-11-07",
+  "last_review_date": "2026-11-07",
+  "v1_applicability": "Nonblocking pipe protocol plus shared posixc mode flags; preserve current upstream reader-close behavior.",
+  "validation": "GCC10.5 actual compiler-posixc and workbench-fs-pipe ABIv1 targets built using official20261105 SDK plus submitted dos/pipe.h. Native pipe_nonblock red: reader closed but write returns1, exit5. Fixed handler cold-loaded: pipe_nonblock and pipe_lock_read exit0. Actual tests build/link ABIv1/v11; v11 pipe_lock_read uses only submitted protocol header overlay, not v1 SDK. No v11 runtime.",
+  "submission_url": "https://github.com/aros-development-team/AROS/pull/2015",
+  "submission_revision": "5a6a8dd302065051a786bb7c2a692b7ecdd9ad6d",
+  "previous_submission_revision": "b2be785fbd6f8fe1dd0e1b9440bfdbed267b6fae",
+  "next_action": "Draft retained; depends on PR2014. Review protocol and combined runtime scope; no automatic merge."
+}
