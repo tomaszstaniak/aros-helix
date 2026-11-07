@@ -1,0 +1,15 @@
+{
+  "id": "aros-pr2026-rebased-review",
+  "upstream": "https://github.com/aros-development-team/AROS",
+  "base": "ff72af933af92968fb52075f8ca6c244b07b62a3",
+  "status": "upstream",
+  "checked_upstream": "ff72af933af92968fb52075f8ca6c244b07b62a3",
+  "checked_date": "2026-11-07",
+  "last_review_date": "2026-11-07",
+  "v1_applicability": "Preserve deliberately closed standard descriptors on private-base startup and exec.",
+  "validation": "GCC 10.5 actual compiler-posixc, stdio_closed and exec_closed_stdin targets build on ABIv1 with official20261105 SDK and strict implicit declarations. exec_closed_stdin builds on ABIv11. Native ABIv1 both tests pass after cold loading candidate; repeated runs recorded. stdio_closed uses private v1 headers and preexisting unbounded pthread_join, tracked for follow-up. No patched ABIv11 runtime tested.",
+  "submission_url": "https://github.com/aros-development-team/AROS/pull/2026",
+  "submission_revision": "789cbb3797f37537df09f3c9e39edb89e579aa07",
+  "previous_submission_revision": "c3f42c9e61c0bc3ceee92931b9f5d0dea40da219",
+  "next_action": "Await maintainer review/CI. Follow up internally bounded pthread wait without unsafe cancellation or changing descriptor coverage."
+}

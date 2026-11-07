@@ -1,0 +1,2 @@
+0001-preserve-closed-standard-descriptors.patch
+0002-preserve-absent-stdin-during-exec.patch

@@ -1,0 +1,246 @@
+From 44ec33aee2fdbd090c9e35fa8c007e959237287f Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 20:52:36 +0100
+Subject: [PATCH] posixc: preserve closed standard descriptors when opening a
+ base
+
+Create the standard FILE wrappers without requiring their descriptors to be open. This avoids fdopen error reporting before StdCBase publication and preserves EBADF for later I/O without reopening descriptors. Share allocation with public fdopen, whose validation remains unchanged.
+---
+ compiler/crt/posixc/__stdio.c                 |  33 +++++-
+ compiler/crt/posixc/__stdio.h                 |   3 +
+ compiler/crt/posixc/fdopen.c                  |  13 +--
+ developer/debug/test/crt/posixc/mmakefile.src |   6 +
+ .../debug/test/crt/posixc/stdio_closed.c      | 105 ++++++++++++++++++
+ 5 files changed, 145 insertions(+), 15 deletions(-)
+ create mode 100644 developer/debug/test/crt/posixc/stdio_closed.c
+
+diff --git a/compiler/crt/posixc/__stdio.c b/compiler/crt/posixc/__stdio.c
+index 7fb5fbac73..1eae88c0cb 100644
+--- a/compiler/crt/posixc/__stdio.c
++++ b/compiler/crt/posixc/__stdio.c
+@@ -19,6 +19,7 @@
+ #include <aros/symbolsets.h>
+ #include <aros/debug.h>
+ #include "__stdio.h"
++#include "__fdesc.h"
+ 
+ int __smode2oflags(const char *mode)
+ {
+@@ -111,6 +112,32 @@ int __oflags2sflags(int omode)
+     return ret;
+ }
+ 
++FILE *__stdio_file(int fd, int oflags)
++{
++    struct PosixCIntBase *PosixCBase =
++        (struct PosixCIntBase *)__aros_getbase_PosixCBase();
++    FILENODE *fn = AllocPooled(PosixCBase->internalpool, sizeof(FILENODE));
++
++    if (!fn)
++        return NULL;
++    AddTail((struct List *)&PosixCBase->stdio_files, (struct Node *)fn);
++    fn->File.flags = __oflags2sflags(oflags);
++    fn->File.fd = fd;
++    return FILENODE2FILE(fn);
++}
++
++static FILE *__stdio_standard(int fd, int default_flags)
++{
++    fdesc *desc = __getfdesc(fd);
++
++    /* A closed standard descriptor still has a FILE object, just as after
++       close(0) in a running program. Do not reopen it or reject this opener.
++       Later stdio calls report EBADF until the descriptor is reused. This
++       hook runs before StdCBase is published, so fdopen's errno path is not
++       available here. Preserve inherited access/append flags when present. */
++    return __stdio_file(fd, desc ? desc->fcb->flags : default_flags);
++}
++
+ int __init_stdio(struct PosixCIntBase *PosixCIntBase)
+ {
+     struct PosixCBase *PosixCBase = (struct PosixCBase *)PosixCIntBase;
+@@ -118,9 +145,9 @@ int __init_stdio(struct PosixCIntBase *PosixCIntBase)
+ 
+     if
+     (
+-        !(PosixCBase->_stdin  = fdopen(STDIN_FILENO, NULL))  ||
+-        !(PosixCBase->_stdout = fdopen(STDOUT_FILENO, NULL)) ||
+-        !(PosixCBase->_stderr = fdopen(STDERR_FILENO, NULL))
++        !(PosixCBase->_stdin  = __stdio_standard(STDIN_FILENO, O_RDONLY))  ||
++        !(PosixCBase->_stdout = __stdio_standard(STDOUT_FILENO, O_WRONLY | O_APPEND)) ||
++        !(PosixCBase->_stderr = __stdio_standard(STDERR_FILENO, O_WRONLY | O_APPEND))
+     )
+     {
+         SetIoErr(ERROR_NO_FREE_STORE);
+diff --git a/compiler/crt/posixc/__stdio.h b/compiler/crt/posixc/__stdio.h
+index 7202de7c93..7191ef9772 100644
+--- a/compiler/crt/posixc/__stdio.h
++++ b/compiler/crt/posixc/__stdio.h
+@@ -31,6 +31,9 @@ typedef struct
+ #define FILENODE2FILE(fn)       (&((fn)->File))
+ #define FILE2FILENODE(f)        ((FILENODE *)(((char *)(f))-offsetof(FILENODE,File)))
+ 
++/* Allocate a FILE wrapper without validating or changing its descriptor. */
++extern FILE *__stdio_file(int fd, int oflags);
++
+ extern int __smode2oflags(const char *mode);
+ extern int __oflags2sflags(int oflags);
+ 
+diff --git a/compiler/crt/posixc/fdopen.c b/compiler/crt/posixc/fdopen.c
+index 17030d8da6..b7bbaf9713 100644
+--- a/compiler/crt/posixc/fdopen.c
++++ b/compiler/crt/posixc/fdopen.c
+@@ -61,11 +61,8 @@
+ 
+ ******************************************************************************/
+ {
+-    struct PosixCIntBase *PosixCBase =
+-        (struct PosixCIntBase *)__aros_getbase_PosixCBase();
+     int oflags, wanted_accmode, current_accmode;
+     fdesc *fdesc;
+-    FILENODE *fn;
+ 
+     if (!(fdesc = __getfdesc(filedes)))
+     {
+@@ -96,13 +93,5 @@
+         }
+     }
+ 
+-    fn = AllocPooled(PosixCBase->internalpool, sizeof(FILENODE));
+-    if (!fn) return NULL;
+-
+-    AddTail ((struct List *)&PosixCBase->stdio_files, (struct Node *)fn);
+-
+-    fn->File.flags = __oflags2sflags(oflags);
+-    fn->File.fd    = filedes;
+-
+-    return FILENODE2FILE(fn);
++    return __stdio_file(filedes, oflags);
+ }
+diff --git a/developer/debug/test/crt/posixc/mmakefile.src b/developer/debug/test/crt/posixc/mmakefile.src
+index 93ec65c203..b3ae1a8f5b 100644
+--- a/developer/debug/test/crt/posixc/mmakefile.src
++++ b/developer/debug/test/crt/posixc/mmakefile.src
+@@ -160,3 +160,9 @@ USER_CPPFLAGS = -D_XOPEN_SOURCE=700
+ 
+ %build_progs mmake=test-crt-posixc-2k8 \
+     files="$(POSIXC2K8TESTFILES)" targetdir=$(EXEDIR)
++
++#MM- test-crt-posixc : test-crt-posixc-stdio-closed
++#MM test-crt-posixc-stdio-closed : includes linklibs
++USER_INCLUDES := -I$(SRCDIR)/$(CURDIR)/..
++USER_CPPFLAGS := -D_GNU_SOURCE
++%build_prog mmake=test-crt-posixc-stdio-closed progname=stdio_closed files=stdio_closed targetdir=$(EXEDIR) uselibs="pthread"
+diff --git a/developer/debug/test/crt/posixc/stdio_closed.c b/developer/debug/test/crt/posixc/stdio_closed.c
+new file mode 100644
+index 0000000000..21807b1df5
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/stdio_closed.c
+@@ -0,0 +1,105 @@
++/*
++    Copyright (C) 2026, The AROS Development Team. All rights reserved.
++
++    Opening a private PosixC base must preserve closed standard descriptors.
++*/
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <unistd.h>
++#include <libraries/posixc.h>
++#include <proto/exec.h>
++#include "test.h"
++
++static int saved[3] = { -1, -1, -1 };
++static int closed_mask;
++static int worker_result;
++
++void cleanup(void)
++{
++    int fd;
++    for (fd = 0; fd < 3; fd++)
++        if (saved[fd] >= 0)
++        {
++            dup2(saved[fd], fd);
++            close(saved[fd]);
++            saved[fd] = -1;
++        }
++}
++
++static void *worker(void *unused)
++{
++    struct PosixCBase *base;
++    FILE *streams[3];
++    int fd;
++    (void)unused;
++    /* The pthread CRT hook has already opened a fresh private base. */
++    base = (struct PosixCBase *)OpenLibrary((CONST_STRPTR)"posixc.library", 0);
++    if (!base) { worker_result = 1; return NULL; }
++    streams[0] = base->_stdin;
++    streams[1] = base->_stdout;
++    streams[2] = base->_stderr;
++    for (fd = 0; fd < 3; fd++)
++    {
++        int result, error;
++        if (!streams[fd] || fileno(streams[fd]) != fd)
++        { worker_result = 2; break; }
++        if (!(closed_mask & (1 << fd))) continue;
++        errno = 0;
++        result = fcntl(fd, F_GETFD);
++        error = errno;
++        if (result != -1 || error != EBADF)
++        { worker_result = 3; break; }
++        errno = 0;
++        result = fd == 0 ? fgetc(streams[fd]) : fputc('X', streams[fd]);
++        error = errno;
++        if (result != EOF || error != EBADF)
++        { worker_result = 4; break; }
++    }
++    CloseLibrary((struct Library *)base);
++    return NULL;
++}
++
++int main(void)
++{
++    static const int masks[] = { 1, 2, 4, 7 };
++    unsigned int mode;
++    for (mode = 0; mode < sizeof(masks) / sizeof(masks[0]); mode++)
++    {
++        pthread_t thread;
++        int fd, created, joined = -1, still_closed = 1;
++        closed_mask = masks[mode];
++        worker_result = 0;
++        for (fd = 0; fd < 3; fd++)
++            if (closed_mask & (1 << fd))
++            {
++                saved[fd] = fcntl(fd, F_DUPFD, 3);
++                TEST(saved[fd] >= 3);
++            }
++        for (fd = 0; fd < 3; fd++)
++            if (closed_mask & (1 << fd)) close(fd);
++        created = pthread_create(&thread, NULL, worker, NULL);
++        if (created == 0) joined = pthread_join(thread, NULL);
++        for (fd = 0; fd < 3; fd++)
++            if (closed_mask & (1 << fd))
++            {
++                int result, error;
++                errno = 0;
++                result = fcntl(fd, F_GETFD);
++                error = errno;
++                if (result != -1 || error != EBADF) still_closed = 0;
++            }
++        cleanup();
++        printf("closed_mask=%d create=%d join=%d worker=%d preserved=%d\n",
++            closed_mask, created, joined, worker_result, still_closed);
++        TEST(created == 0);
++        TEST(joined == 0);
++        TEST(worker_result == 0);
++        TEST(still_closed);
++        errno = 0;
++        TEST(fdopen(-1, "r") == NULL);
++        TEST(errno == EBADF);
++    }
++    return OK;
++}
+-- 
+2.54.0 (Apple Git-157)
