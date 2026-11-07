@@ -8,12 +8,13 @@
   "checked_date": "2026-11-03",
   "validation": "GCC10.5 actual affected target builds/links: 7 successful combinations. Targets: close_pipe_progress, vfork_context, vfork_fd, vfork_fd_thread. Pre-existing v11 private-header exclusions: vfork_context (libraries/posixc.h absent; original source fails identically). Original custom target fails on missing test.h; restored USER_INCLUDES makes it build. No guest runtime repeated.",
   "related_submission": "https://github.com/aros-development-team/AROS/pull/2014",
-  "next_action": "Follow remaining generic Codacy findings and maintainer review; retain recorded build/runtime qualification limits.",
+  "next_action": "Historical review-only series; current full rebased series and submission are tracked in ../aros-v1-pr2014-rebased-review/metadata.json.",
   "review_source_sha256": {
     "developer/debug/test/crt/posixc/mmakefile.src": "2708dd44cf7ba9cf0ede195dc38e1ee7646963649b64a89ff302e2a4abd1d4ca",
     "developer/debug/test/crt/posixc/vfork_context.c": "38707b449023177267140e357dcafde08de6ade61f04b71bb41c6a5b5783e6d7",
     "developer/debug/test/crt/posixc/vfork_fd.c": "68c990cd4e2d532e6125ceafdb50d089137618e46eb30f93b034aa145a839593"
   },
   "submission_url": "https://github.com/aros-development-team/AROS/pull/2014",
-  "submission_revision": "635fce48346918957bb5cd060d5603f8a01ebfef"
+  "submission_revision": "635fce48346918957bb5cd060d5603f8a01ebfef",
+  "last_review_date": "2026-11-07"
 }

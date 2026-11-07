@@ -1,0 +1,509 @@
+From 4fee88256718f9bf0ad213d7b0f4318b28b6deda Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 17:13:36 +0100
+Subject: [PATCH 2/2] posixc: reserve and publish new native descriptors
+ atomically
+
+---
+ compiler/crt/posixc/__fdesc.c                 |  93 +++++++++++
+ compiler/crt/posixc/__fdesc.h                 |   4 +
+ compiler/crt/posixc/dup.c                     |   2 +-
+ compiler/crt/posixc/fcntl.c                   |  34 ++---
+ compiler/crt/posixc/opendir.c                 |   3 +-
+ compiler/crt/posixc/pipe.c                    |  14 +-
+ .../debug/test/crt/posixc/fcntl_duplicate.c   | 144 ++++++++++++++++++
+ developer/debug/test/crt/posixc/mmakefile.src |   1 +
+ .../debug/test/crt/posixc/test_atomic_dup.py  |  67 ++++++++
+ 9 files changed, 326 insertions(+), 36 deletions(-)
+ create mode 100644 developer/debug/test/crt/posixc/fcntl_duplicate.c
+ create mode 100644 developer/debug/test/crt/posixc/test_atomic_dup.py
+
+diff --git a/compiler/crt/posixc/__fdesc.c b/compiler/crt/posixc/__fdesc.c
+index 9cf4614306..a17bd131ef 100644
+--- a/compiler/crt/posixc/__fdesc.c
++++ b/compiler/crt/posixc/__fdesc.c
+@@ -23,6 +23,7 @@
+ #include <stdlib.h>
+ #include <unistd.h>
+ #include <errno.h>
++#include <limits.h>
+ 
+ #include "__fdesc.h"
+ #include "__dos64.h"
+@@ -266,6 +267,98 @@ int __getfirstfd(register int startfd)
+     }
+ }
+ 
++/* Reserve a free slot only: never replace an occupied descriptor or retain
++   another table's reservation. Caller holds the table guard through publish. */
++static int __reserve_freefd(struct PosixCIntBase *PosixCBase, int minimum, int *error)
++{
++    struct Library *FDBase = NULL;
++    int target, reserved = 0;
++    if (minimum < 0 || minimum == INT_MAX) { *error = EINVAL; goto fail; }
++    if (__fdlib_available(PosixCBase)) FDBase = PosixCBase->PosixCFDBase;
++    target = minimum;
++    for (;;) {
++        if (target == INT_MAX) { *error = EMFILE; goto fail; }
++        if (target < FD_SLOTS(PosixCBase) && FD_ARRAY(PosixCBase)[target]) {
++            ++target;
++            continue;
++        }
++        /* 0..2 are local DOS streams, not global fd.library numbers. */
++        if (target > STDERR_FILENO && FDBase) {
++            *error = FD_Reserve(target, FD_OWNER_POSIXC, NULL);
++            if (*error == EBUSY) { ++target; continue; }
++            if (*error) goto fail;
++            reserved = 1;
++        }
++        break;
++    }
++    if (target >= FD_SLOTS(PosixCBase)) {
++        size_t size = ((size_t)target + 1) * sizeof(fdesc *);
++        void *array = AllocPooled(FD_POOL(PosixCBase), size);
++        if (!array) { *error = ENOMEM; goto fail; }
++        if (FD_ARRAY(PosixCBase)) {
++            size_t oldsize = FD_SLOTS(PosixCBase) * sizeof(fdesc *);
++            CopyMem(FD_ARRAY(PosixCBase), array, oldsize);
++            FreePooled(FD_POOL(PosixCBase), FD_ARRAY(PosixCBase), oldsize);
++        }
++        FD_ARRAY(PosixCBase) = array;
++        FD_SLOTS(PosixCBase) = target + 1;
++    }
++    return target;
++fail:
++    if (reserved) FD_Free(target, FD_OWNER_POSIXC);
++    return -1;
++}
++
++/* Publish an already initialized descriptor before releasing the guard. This
++   also reserves local 0..2 through the table pointer, not fd.library. */
++int __publish_newfd(fdesc *desc, int minimum)
++{
++    struct PosixCIntBase *PosixCBase =
++        (struct PosixCIntBase *)__aros_getbase_PosixCBase();
++    int target, error = 0;
++    FD_LOCK(PosixCBase);
++    target = __reserve_freefd(PosixCBase, minimum, &error);
++    if (target >= 0) __setfdesc(target, desc);
++    FD_UNLOCK(PosixCBase);
++    if (target < 0) __set_errno(PosixCBase, error);
++    return target;
++}
++
++/* Atomic guarantees apply to native descriptors. Registered foreign owners
++   retain their existing ordinary duplication protocol. */
++int __dupfd(int fd, int minimum, int flags)
++{
++    struct PosixCIntBase *PosixCBase =
++        (struct PosixCIntBase *)__aros_getbase_PosixCBase();
++    fdesc *source, *copy;
++    int target, error = 0;
++    FD_LOCK(PosixCBase);
++    source = __getfdesc(fd);
++    if (!source) {
++        const struct fd_hooks *hooks = __getfdhooks(fd, NULL);
++        if (hooks && flags == 0 && minimum >= 0) {
++            FD_UNLOCK(PosixCBase);
++            return dup2(fd, __getfirstfd(minimum));
++        }
++        error = hooks ? (minimum < 0 ? EINVAL : ENOTSUP) : EBADF;
++        goto fail;
++    }
++    copy = __alloc_fdesc();
++    if (!copy) { error = ENOMEM; goto fail; }
++    target = __reserve_freefd(PosixCBase, minimum, &error);
++    if (target < 0) { __free_fdesc(copy); goto fail; }
++    copy->fdflags = flags;
++    copy->fcb = source->fcb;
++    __fcb_addref(copy->fcb);
++    __setfdesc(target, copy);
++    FD_UNLOCK(PosixCBase);
++    return target;
++fail:
++    FD_UNLOCK(PosixCBase);
++    __set_errno(PosixCBase, error);
++    return -1;
++}
++
+ int __getfdslot(int wanted_fd)
+ {
+     struct PosixCIntBase *PosixCBase =
+diff --git a/compiler/crt/posixc/__fdesc.h b/compiler/crt/posixc/__fdesc.h
+index 505d216c9a..7918bca01a 100644
+--- a/compiler/crt/posixc/__fdesc.h
++++ b/compiler/crt/posixc/__fdesc.h
+@@ -124,4 +124,8 @@ void __flock_release(fcb *f);
+ struct fd_hooks;
+ const struct fd_hooks *__getfdhooks(int fd, APTR *datap);
+ 
++/* Atomic duplicate into a free slot, with descriptor flags set before publication. */
++int __dupfd(int fd, int minimum, int flags);
++int __publish_newfd(fdesc *desc, int minimum);
++
+ #endif /* ___FDESC_H */
+diff --git a/compiler/crt/posixc/dup.c b/compiler/crt/posixc/dup.c
+index 4cd4e88c89..ad2a86c011 100644
+--- a/compiler/crt/posixc/dup.c
++++ b/compiler/crt/posixc/dup.c
+@@ -55,6 +55,6 @@
+ 
+ ******************************************************************************/
+ {
+-    return dup2(oldfd, __getfirstfd(0));
++    return __dupfd(oldfd, 0, 0);
+ }
+ 
+diff --git a/compiler/crt/posixc/fcntl.c b/compiler/crt/posixc/fcntl.c
+index 93cf5333fd..81bb0170c7 100644
+--- a/compiler/crt/posixc/fcntl.c
++++ b/compiler/crt/posixc/fcntl.c
+@@ -91,6 +91,15 @@
+ 
+ ******************************************************************************/
+ {
++    if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
++    {
++        va_list ap;
++        int minimum;
++        va_start(ap, cmd);
++        minimum = va_arg(ap, int);
++        va_end(ap);
++        return __dupfd(fd, minimum, cmd == F_DUPFD_CLOEXEC ? FD_CLOEXEC : 0);
++    }
+     fdesc *desc = __getfdesc(fd);
+ 
+     if (!desc)
+@@ -129,15 +138,6 @@
+                         hooks->fdh_ioctl(data, fd, FIONBIO, &nb, &e2);
+                     return 0;
+                 }
+-                case F_DUPFD:
+-                {
+-                    va_list ap;
+-                    int arg;
+-                    va_start(ap, cmd);
+-                    arg = va_arg(ap, int);
+-                    va_end(ap);
+-                    return dup2(fd, __getfirstfd(arg));
+-                }
+                 default:
+                     errno = EINVAL;
+                     return -1;
+@@ -149,22 +149,6 @@
+ 
+     switch (cmd)
+     {
+-        case F_DUPFD:
+-        {
+-            va_list ap;
+-            int     arg;
+-            
+-            va_start(ap, cmd);
+-            arg = va_arg(ap, int);
+-            va_end(ap);
+-            
+-            /*
+-                FIXME: FD_CLOEXEC must be off on the copy, once this flag
+-                       is supported (related to F_GETFD and F_SETFD).
+-            */
+-            
+-            return dup2(fd, __getfirstfd(arg));
+-        }
+         case F_GETFD:
+             return desc->fdflags;
+             
+diff --git a/compiler/crt/posixc/opendir.c b/compiler/crt/posixc/opendir.c
+index 9c415ecd87..818a8d85c8 100644
+--- a/compiler/crt/posixc/opendir.c
++++ b/compiler/crt/posixc/opendir.c
+@@ -141,14 +141,13 @@
+     desc->fcb->opencount = 1;
+     desc->fcb->privflags |= _FCB_ISDIR;
+ 
+-    fd = __getfdslot(__getfirstfd(3));
++    fd = __publish_newfd(desc, 3);
+     /* Slot allocation may fail; never publish through a negative index. */
+     if (fd < 0)
+     {
+         __free_fdesc(desc);
+         goto err5;
+     }
+-    __setfdesc(fd, desc);
+ 
+     dir->fd = fd;
+     dir->pos = 0;
+diff --git a/compiler/crt/posixc/pipe.c b/compiler/crt/posixc/pipe.c
+index 7a8616ac21..3114ac93e7 100644
+--- a/compiler/crt/posixc/pipe.c
++++ b/compiler/crt/posixc/pipe.c
+@@ -106,25 +106,23 @@
+     InitSemaphore(&wfcb->io_lock);
+     InitSemaphore(&wfcb->ref_lock);
+ 
+-    rfd = __getfdslot(__getfirstfd(0));
+-    if (rfd < 0)
+-        goto err;
+     rdesc->fdflags = 0;
+     rdesc->fcb = rfcb;
+     rdesc->fcb->handle    = reader;
+     rdesc->fcb->flags     = O_RDONLY;
+     rdesc->fcb->opencount = 1;
+-    __setfdesc(rfd, rdesc);
+-
+-    wfd = __getfdslot(__getfirstfd(rfd));
+-    if (wfd < 0)
++    rfd = __publish_newfd(rdesc, 0);
++    if (rfd < 0)
+         goto err;
++
+     wdesc->fdflags = 0;
+     wdesc->fcb = wfcb;
+     wdesc->fcb->handle    = writer;
+     wdesc->fcb->flags     = O_WRONLY;
+     wdesc->fcb->opencount = 1;
+-    __setfdesc(wfd, wdesc);
++    wfd = __publish_newfd(wdesc, 0);
++    if (wfd < 0)
++        goto err;
+ 
+     pipedes[0] = rfd;
+     pipedes[1] = wfd;
+diff --git a/developer/debug/test/crt/posixc/fcntl_duplicate.c b/developer/debug/test/crt/posixc/fcntl_duplicate.c
+new file mode 100644
+index 0000000000..718fa19b6c
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/fcntl_duplicate.c
+@@ -0,0 +1,144 @@
++/*
++    Copyright (C) 2026, The AROS Development Team. All rights reserved.
++
++    Native descriptor duplication and close-on-exec regression.
++*/
++#define _GNU_SOURCE
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <errno.h>
++#include <sys/wait.h>
++#include <proto/dos.h>
++#include "test.h"
++
++static int endpoints[2] = {-1, -1};
++static int duplicate = -1;
++static int ordinary = -1;
++static int plain = -1;
++
++void cleanup(void)
++{
++    if (ordinary >= 0)
++        close(ordinary);
++    if (plain >= 0)
++        close(plain);
++    if (duplicate >= 0)
++        close(duplicate);
++    if (endpoints[0] >= 0)
++        close(endpoints[0]);
++    if (endpoints[1] >= 0)
++        close(endpoints[1]);
++}
++
++static int inspect(int fd, int *error)
++{
++    int result;
++
++    errno = 0;
++    result = fcntl(fd, F_GETFD);
++    *error = errno;
++    return result;
++}
++
++static int check_child(int original, int copy)
++{
++    int flags, error;
++
++    flags = inspect(original, &error);
++    printf("CHILD original=%d flags=%d errno=%d\n", original, flags, error);
++    if (flags < 0)
++        return 21;
++
++    flags = inspect(copy, &error);
++    printf("CHILD duplicate=%d flags=%d errno=%d expected_EBADF=%d\n",
++        copy, flags, error, EBADF);
++    return flags == -1 && error == EBADF ? 0 : 22;
++}
++
++int main(int argc, char **argv)
++{
++    char program[1024], original_arg[32], copy_arg[32];
++    int flags, result, error, status = -1;
++    pid_t child, waited = 0;
++    unsigned int polls;
++
++    if (argc == 4 && strcmp(argv[1], "--child") == 0)
++        return check_child(atoi(argv[2]), atoi(argv[3]));
++
++    TEST(NameFromLock(GetProgramDir(), (STRPTR)program, sizeof(program)) != 0);
++    TEST(AddPart((STRPTR)program, FilePart((CONST_STRPTR)argv[0]), sizeof(program)) != 0);
++    TEST(pipe(endpoints) == 0);
++
++    TEST(fcntl(endpoints[0], F_SETFD, FD_CLOEXEC) == 0);
++    ordinary = dup(endpoints[0]);
++    TEST(ordinary >= 0);
++    TEST(fcntl(ordinary, F_GETFD) == 0);
++    TEST(close(ordinary) == 0);
++    ordinary = -1;
++    TEST(fcntl(endpoints[0], F_SETFD, 0) == 0);
++
++    errno = 0;
++    result = fcntl(endpoints[0], F_DUPFD_CLOEXEC, -1);
++    error = errno;
++    TEST(result == -1 && error == EINVAL);
++    errno = 0;
++    result = fcntl(-1, F_DUPFD_CLOEXEC, 32);
++    error = errno;
++    TEST(result == -1 && error == EBADF);
++
++    printf("CONSTANTS F_DUPFD=%d F_DUPFD_CLOEXEC=%d F_GETFD=%d FD_CLOEXEC=%d\n",
++        F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, FD_CLOEXEC);
++    errno = 0;
++    plain = fcntl(endpoints[0], F_DUPFD, 32);
++    error = errno;
++    printf("DUPFD minimum=32 result=%d errno=%d\n", plain, error);
++    TEST(plain >= 32);
++    flags = inspect(plain, &error);
++    printf("DUPFD flags=%d errno=%d\n", flags, error);
++    TEST(flags >= 0 && !(flags & FD_CLOEXEC));
++    TEST(close(plain) == 0);
++    plain = -1;
++
++    errno = 0;
++    duplicate = fcntl(endpoints[0], F_DUPFD_CLOEXEC, 32);
++    error = errno;
++    printf("DUPFD_CLOEXEC minimum=32 result=%d errno=%d\n", duplicate, error);
++    TEST(duplicate >= 32);
++    flags = inspect(duplicate, &error);
++    printf("DUPFD_CLOEXEC flags=%d errno=%d\n", flags, error);
++    TEST(flags >= 0 && (flags & FD_CLOEXEC));
++    flags = inspect(endpoints[0], &error);
++    printf("ORIGINAL fd=%d flags=%d errno=%d\n", endpoints[0], flags, error);
++    TEST(flags >= 0);
++
++    snprintf(original_arg, sizeof(original_arg), "%d", endpoints[0]);
++    snprintf(copy_arg, sizeof(copy_arg), "%d", duplicate);
++    fflush(stdout);
++    child = vfork();
++    if (child == 0)
++    {
++        execl(program, program, "--child", original_arg, copy_arg, (char *)NULL);
++        _exit(111);
++    }
++    TEST(child > 0);
++
++    for (polls = 0; polls < 250; ++polls)
++    {
++        errno = 0;
++        waited = waitpid(child, &status, WNOHANG);
++        error = errno;
++        if (waited != 0 && !(waited < 0 && error == EINTR))
++            break;
++        Delay(1);
++    }
++    printf("COLLECT expected=%ld got=%ld status=%d errno=%d polls=%u\n",
++        (long)child, (long)waited, status, error, polls);
++    TEST(waited == child);
++    TEST(status == 0);
++    cleanup();
++    printf("FCNTL_DUPLICATE_RESULT=0\n");
++    return OK;
++}
+diff --git a/developer/debug/test/crt/posixc/mmakefile.src b/developer/debug/test/crt/posixc/mmakefile.src
+index f79fba5156..f466912c53 100644
+--- a/developer/debug/test/crt/posixc/mmakefile.src
++++ b/developer/debug/test/crt/posixc/mmakefile.src
+@@ -12,6 +12,7 @@ POSIXCTESTFILES := \
+         fchdir \
+         fchmod \
+         fcntl \
++        fcntl_duplicate \
+         fd_reservation \
+         vfork_fd \
+         flock \
+diff --git a/developer/debug/test/crt/posixc/test_atomic_dup.py b/developer/debug/test/crt/posixc/test_atomic_dup.py
+new file mode 100644
+index 0000000000..5859b28a15
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/test_atomic_dup.py
+@@ -0,0 +1,67 @@
++#!/usr/bin/env python3
++"""Compile the actual duplicate helper against a deterministic table harness."""
++
++# A competing global owner takes the selected slot immediately before reserve;
++# lookup/publication mocks also require the spanning table guard.
++from pathlib import Path
++import subprocess, tempfile
++root = Path(__file__).resolve().parents[5]
++source = (root / "compiler/crt/posixc/__fdesc.c").read_text()
++helper = source[source.index("static int __reserve_freefd("):source.index("int __getfdslot(")]
++shim = r'''#include <assert.h>
++#include <errno.h>
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++#include <unistd.h>
++typedef struct {int refs;} fcb;
++typedef struct {int fdflags;fcb *fcb;} fdesc;
++struct Library {int unused;};
++struct PosixCIntBase {struct Library *PosixCFDBase;fdesc **array;int slots;};
++static struct Library lib;
++static struct PosixCIntBase base;
++static int held, occupied[128], inject=1, fail_alloc, reserves, releases;
++static fcb object={1};
++static fdesc original={1,&object};
++#define FD_OWNER_POSIXC 1
++#define FD_LOCK(b) do {assert(!held);held=1;} while(0)
++#define FD_UNLOCK(b) do {assert(held);held=0;} while(0)
++#define FD_SLOTS(b) ((b)->slots)
++#define FD_ARRAY(b) ((b)->array)
++#define FD_POOL(b) (b)
++static void *__aros_getbase_PosixCBase(void){return &base;}
++static fdesc *__getfdesc(int fd){assert(held);return fd>=0&&fd<base.slots?base.array[fd]:NULL;}
++struct fd_hooks;
++static const struct fd_hooks *__getfdhooks(int fd,void *p){(void)fd;(void)p;return NULL;}
++static int __getfirstfd(int minimum){return minimum;}
++static int __fdlib_available(void *b){(void)b;return 1;}
++#define FD_Reserve(fd,owner,data) reserve(fd)
++static int reserve(int fd){assert(held);if(inject){occupied[fd]=1;inject=0;}if(occupied[fd])return EBUSY;occupied[fd]=1;reserves++;return 0;}
++#define FD_Free(fd,owner) release(fd)
++static void release(int fd){assert(held);assert(occupied[fd]);occupied[fd]=0;releases++;}
++static void *AllocPooled(void *pool,size_t n){(void)pool;assert(held);return fail_alloc?NULL:calloc(1,n);}
++#define CopyMem(a,b,n) memcpy(b,a,n)
++#define FreePooled(pool,p,n) free(p)
++static fdesc *__alloc_fdesc(void){assert(held);return calloc(1,sizeof(fdesc));}
++static void __free_fdesc(fdesc *f){assert(held);free(f);}
++static void __fcb_addref(fcb *f){assert(held);f->refs++;}
++static void __setfdesc(int fd,fdesc *f){assert(held);assert(!base.array[fd]);assert(f->fdflags==0||f->fdflags==1);base.array[fd]=f;}
++static void __set_errno(void *b,int e){(void)b;errno=e;}
++'''
++main = r'''int main(void){
++ base.PosixCFDBase=&lib;base.slots=16;base.array=calloc(16,sizeof(fdesc*));base.array[3]=&original;occupied[3]=1;
++ int fd=__dupfd(3,8,1);assert(fd==9);assert(occupied[8]);assert(base.array[8]==NULL);assert(base.array[9]->fdflags==1);assert(original.fdflags==1);assert(object.refs==2);assert(!held);
++ fd=__dupfd(3,10,0);assert(fd==10);assert(base.array[10]->fdflags==0);
++ fail_alloc=1;int before=reserves;errno=0;assert(__dupfd(3,20,1)==-1);assert(errno==ENOMEM);assert(reserves==before+1);assert(releases==1);assert(!occupied[20]);assert(!held);
++ errno=0;assert(__dupfd(3,-1,1)==-1&&errno==EINVAL);assert(!held);
++ fail_alloc=0;occupied[0]=1;int oldres=reserves;fd=__dupfd(3,0,1);assert(fd==0);assert(reserves==oldres);assert(base.array[0]->fdflags==1);
++ fdesc *pipe_end=calloc(1,sizeof(fdesc));pipe_end->fcb=&object;pipe_end->fdflags=0;inject=1;
++ fd=__publish_newfd(pipe_end,11);assert(fd==12);assert(occupied[11]);assert(base.array[11]==NULL);assert(base.array[12]==pipe_end);assert(!held);
++ puts("atomic duplicate/publish helpers: interleaved reservation, guarded publication, flags and rollback passed");return 0;}
++'''
++with tempfile.TemporaryDirectory(prefix="aros-atomic-dup-") as tmp:
++    c=Path(tmp)/"test.c";exe=Path(tmp)/"test"
++    c.write_text(shim+helper+main)
++    subprocess.run(["cc","-std=c99","-Wall","-Wextra","-Werror",str(c),"-o",str(exe)],check=True)
++    subprocess.run([str(exe)],check=True)
+-- 
+2.54.0 (Apple Git-157)
+
