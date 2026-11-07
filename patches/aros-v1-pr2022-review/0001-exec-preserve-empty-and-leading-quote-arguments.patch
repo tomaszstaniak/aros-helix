@@ -1,0 +1,105 @@
+From 12f141af67756e1322a93129efc8ea8e7ad4ebce Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 18:56:56 +0100
+Subject: [PATCH] posixc: preserve empty exec arguments in the DOS command line
+
+---
+ compiler/crt/posixc/__exec.c                  |  3 +-
+ developer/debug/test/crt/posixc/exec_empty.c  | 58 +++++++++++++++++++
+ developer/debug/test/crt/posixc/mmakefile.src |  1 +
+ 3 files changed, 61 insertions(+), 1 deletion(-)
+ create mode 100644 developer/debug/test/crt/posixc/exec_empty.c
+
+diff --git a/compiler/crt/posixc/__exec.c b/compiler/crt/posixc/__exec.c
+index bdd3ba7a04..6548d9476c 100644
+--- a/compiler/crt/posixc/__exec.c
++++ b/compiler/crt/posixc/__exec.c
+@@ -758,7 +758,8 @@ static char *appendargs(char *argptr, int *argssizeptr, char *const args[], APTR
+     
+     for (argsit = args; *argsit && argptr; argsit++)
+     {
+-        if(containswhite(*argsit))
++        /* DOS treats a leading quote as syntax, and skips unquoted empties. */
++        if (**argsit == '\0' || **argsit == '"' || containswhite(*argsit))
+         {
+             char *escaped = escape(*argsit);
+             if(!escaped)
+diff --git a/developer/debug/test/crt/posixc/exec_empty.c b/developer/debug/test/crt/posixc/exec_empty.c
+new file mode 100644
+index 0000000000..209dc2d6fd
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/exec_empty.c
+@@ -0,0 +1,58 @@
++/*
++    Copyright (C) 2026, The AROS Development Team. All rights reserved.
++
++    execve must preserve empty and leading-quote arguments.
++*/
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/wait.h>
++#include <proto/dos.h>
++#include "test.h"
++
++void cleanup(void)
++{
++}
++
++int main(int argc, char **argv)
++{
++    char program[1024];
++    pid_t child, waited = 0;
++    int status = -1;
++    unsigned int polls;
++
++    if (argc > 1 && strcmp(argv[1], "--child") == 0)
++    {
++        int i;
++        if (argc == 8 && argv[2][0] == '\0' &&
++            strcmp(argv[3], "a b") == 0 && argv[4][0] == '\0' &&
++            strcmp(argv[5], "tail") == 0 &&
++            strcmp(argv[6], "\"q") == 0 && argv[7][0] == '\0')
++            return 0;
++        fprintf(stderr, "child argc=%d\n", argc);
++        for (i = 0; i < argc; ++i)
++            fprintf(stderr, "argv[%d]=<%s>\n", i, argv[i]);
++        return 24;
++    }
++    TEST(NameFromLock(GetProgramDir(), (STRPTR)program, sizeof(program)) != 0);
++    TEST(AddPart((STRPTR)program, FilePart((CONST_STRPTR)argv[0]), sizeof(program)) != 0);
++    child = vfork();
++    if (child == 0)
++    {
++        char *const arguments[] = {program, "--child", "", "a b", "", "tail", "\"q", "", NULL};
++        char *const environment[] = {NULL};
++        execve(program, arguments, environment);
++        _exit(25);
++    }
++    TEST(child > 0);
++    for (polls = 0; polls < 250; ++polls)
++    {
++        waited = waitpid(child, &status, WNOHANG);
++        if (waited != 0)
++            break;
++        Delay(1);
++    }
++    TEST(waited == child);
++    TEST(status == 0);
++    return OK;
++}
+diff --git a/developer/debug/test/crt/posixc/mmakefile.src b/developer/debug/test/crt/posixc/mmakefile.src
+index 93ec65c203..8ce06154a6 100644
+--- a/developer/debug/test/crt/posixc/mmakefile.src
++++ b/developer/debug/test/crt/posixc/mmakefile.src
+@@ -8,6 +8,7 @@ POSIXCTESTFILES := \
+         chmod \
+         chown \
+         execl \
++        exec_empty \
+         execl2 execl2_vfork execl2_slave \
+         fchdir \
+         fchmod \
+-- 
+2.54.0 (Apple Git-157)
+

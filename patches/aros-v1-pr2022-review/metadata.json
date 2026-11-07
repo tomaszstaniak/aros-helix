@@ -1,0 +1,15 @@
+{
+  "id": "aros-pr2022-review",
+  "upstream": "https://github.com/aros-development-team/AROS",
+  "base": "ff72af933af92968fb52075f8ca6c244b07b62a3",
+  "status": "upstream",
+  "checked_upstream": "ff72af933af92968fb52075f8ca6c244b07b62a3",
+  "checked_date": "2026-11-07",
+  "last_review_date": "2026-11-07",
+  "v1_applicability": "Preserve empty and leading-double-quote argv entries through DOS command serialization.",
+  "validation": "GCC 10.5.0 actual compiler-posixc and exec_empty targets on x86_64 ABIv1 with official 20261105 SDK; strict implicit declarations. exec_empty also compiles/links on ABIv11. Cold-loaded ABIv1 candidate reproduces quote failure before change; corrected candidate passes twice, exit 0. No patched ABIv11 runtime tested.",
+  "submission_url": "https://github.com/aros-development-team/AROS/pull/2022",
+  "submission_revision": "12f141af67756e1322a93129efc8ea8e7ad4ebce",
+  "previous_submission_revision": "09767bf913b68cdc3542fe41f92edef996ea5ada",
+  "next_action": "Await maintainer review and CI; do not merge automatically."
+}
