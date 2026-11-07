@@ -1,0 +1,15 @@
+{
+  "id": "aros-pr2033-review",
+  "upstream": "https://github.com/aros-development-team/AROS",
+  "base": "ff72af933af92968fb52075f8ca6c244b07b62a3",
+  "status": "upstream",
+  "checked_upstream": "ff72af933af92968fb52075f8ca6c244b07b62a3",
+  "checked_date": "2026-11-07",
+  "last_review_date": "2026-11-07",
+  "v1_applicability": "Native errno regression only: redundant production mapping removed after current stdcio passes.",
+  "validation": "Actual remove_errno target builds/links with GCC10.5 on x86_64 ABIv1/v11. Actual compiler-stdcio built from ff72af933a with official20261105 SDK and strict implicit declarations. Cold-loaded stdcio0.11 on nightly20261105 with unchanged stock posixc0.41 passes main-task and pthread tests, exit0. No v11 runtime repeated.",
+  "submission_url": "https://github.com/aros-development-team/AROS/pull/2033",
+  "submission_revision": "df7d882e99b2ae109446206331d70d69c3650b9e",
+  "previous_submission_revision": "ebbac6675003ba79d6d635d59e48afe94f6cacbd",
+  "next_action": "Await maintainer review of test-only PR; old posixc production mapping is withdrawn."
+}
