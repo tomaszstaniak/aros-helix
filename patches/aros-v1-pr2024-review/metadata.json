@@ -1,0 +1,13 @@
+{
+  "id": "aros-pr2024-review",
+  "upstream": "https://github.com/aros-development-team/AROS",
+  "base": "ad592613cb5537c85d96b119cb63ca4c484ad73f",
+  "status": "upstream",
+  "checked_upstream": "ff72af933af92968fb52075f8ca6c244b07b62a3",
+  "checked_date": "2026-11-07",
+  "v1_applicability": "Existing v1 exec credentials regression; test include convention only.",
+  "validation": "Actual generated exec_credentials target compiles and links with GCC 10.5.0 for x86_64 ABIv1 and ABIv11, -Werror=implicit-function-declaration. Explicit matching sysroots; ELF ABI bytes 1 and 11 checked. No runtime repeated for this include-only change.",
+  "submission_url": "https://github.com/aros-development-team/AROS/pull/2024",
+  "submission_revision": "e505784c17258e1a0d83612c6ea3c31d3c35db0c",
+  "next_action": "Push verified follow-up and respond to maintainer; remaining umask Codacy annotations were explained in the existing discussion."
+}

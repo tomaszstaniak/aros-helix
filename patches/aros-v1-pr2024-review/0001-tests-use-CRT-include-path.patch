@@ -1,0 +1,25 @@
+From e505784c17258e1a0d83612c6ea3c31d3c35db0c Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 7 Nov 2026 11:01:42 +0100
+Subject: [PATCH] tests: use the CRT include path in exec_credentials
+
+---
+ developer/debug/test/crt/posixc/exec_credentials.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/developer/debug/test/crt/posixc/exec_credentials.c b/developer/debug/test/crt/posixc/exec_credentials.c
+index 30837a1a6f..6c5e3dfae8 100644
+--- a/developer/debug/test/crt/posixc/exec_credentials.c
++++ b/developer/debug/test/crt/posixc/exec_credentials.c
+@@ -6,7 +6,7 @@
+ #include <sys/stat.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+-#include "../test.h"
++#include "test.h"
+ 
+ static mode_t saved_mask;
+ static uid_t saved_uid, saved_euid;
+-- 
+2.54.0 (Apple Git-157)
+
