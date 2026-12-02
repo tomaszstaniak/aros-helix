@@ -1,0 +1,19 @@
+{
+  "base": "9a0c82c1e19df04b8f4e79dff0e447de70599b07",
+  "candidate_revision": "f19b85d5d48a3c99000227d211daf855cae384cc",
+  "candidate_tree": "22c524bfd0eac2ed89f1238a84bcb0ee5d6a48b6",
+  "status": "candidate",
+  "checked_upstream": "9a0c82c1e19df04b8f4e79dff0e447de70599b07",
+  "checked_date": "2026-12-02",
+  "submission_url": "https://github.com/aros-development-team/AROS/pull/2014",
+  "public_revision": "e5f3b5757419f398d6560fd87c303363b39204ef",
+  "requires_pr": [],
+  "patch_sha256": "bde06677c979288beaa021850fbddd51a28ed66521e70dcf20e02d37c7fc52d6",
+  "validation": "GCC 10.5 x86_64 ABIv1 compiler-posixc and actual x86_64 ABIv1/ABIv11 test targets built with implicit function declarations treated as errors. No new guest execution.",
+  "test_programs": [
+    "vfork_fd",
+    "vfork_fd_thread",
+    "close_pipe_progress"
+  ],
+  "publication": "Normal git push --dry-run refused by the public pre-push hook on four commits already present in upstream history. Public draft head unchanged."
+}
