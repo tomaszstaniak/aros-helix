@@ -1,0 +1,18 @@
+{
+  "id": "aros-pr2015-20261212",
+  "status": "candidate",
+  "upstream": "https://github.com/aros-development-team/AROS",
+  "base": "9919be6f750bd70e13bea5a8c735785fee23f29c",
+  "source_revision": "e7f84f02c5edb873bd8c75eeb1b91ffd36c350ec",
+  "checked_upstream": "46131605b7f7486c4e1c0d9811fd2b01402404b6",
+  "checked_date": "2026-12-12",
+  "last_review_date": "2026-12-12",
+  "v1_applicability": "AROS mainline ABIv1",
+  "submission_url": "https://github.com/aros-development-team/AROS/pull/2015",
+  "submission_revision": "5a6a8dd302065051a786bb7c2a692b7ecdd9ad6d",
+  "requires_pr": [
+    2014
+  ],
+  "validation": "pc-x86_64 ABIv1 GCC 10.5.0. Guest results where listed on QEMU nightly 20261208. compiler-posixc, workbench-fs-pipe, pipe_nonblock and pipe_lock_read built. No new guest run.",
+  "next_action": "Wait for #2014 to land. Local publication guard rejects inherited commits in the public branch range. Owner review required. Recheck upstream, version, tests and dependencies before updating the PR."
+}

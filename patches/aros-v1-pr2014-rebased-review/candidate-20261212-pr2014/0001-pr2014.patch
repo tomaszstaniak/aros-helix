@@ -1,0 +1,1025 @@
+From 9919be6f750bd70e13bea5a8c735785fee23f29c Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:07:55 +0100
+Subject: [PATCH] posixc: retain inherited descriptors and release retired
+ slots outside table locks
+
+---
+ compiler/crt/posixc/__fdesc.c                 | 112 ++++++++++---
+ compiler/crt/posixc/__fdesc.h                 |  13 ++
+ compiler/crt/posixc/__posixc_intbase.h        |   3 +
+ compiler/crt/posixc/__posixc_nixmain.c        |   2 +-
+ compiler/crt/posixc/__threadhook.c            |  36 ++++-
+ compiler/crt/posixc/__vfork.c                 |  12 ++
+ compiler/crt/posixc/close.c                   |  54 ++-----
+ compiler/crt/posixc/closedir.c                |  22 +--
+ compiler/crt/posixc/dup2.c                    |  16 +-
+ compiler/crt/posixc/opendir.c                 |   1 +
+ compiler/crt/posixc/pipe.c                    |   2 +
+ compiler/crt/posixc/posixc.conf               |   2 +-
+ compiler/crt/posixc/umask.c                   |   2 +-
+ .../test/crt/posixc/README.fd-inheritance     |  17 ++
+ .../test/crt/posixc/close_pipe_progress.c     | 136 ++++++++++++++++
+ developer/debug/test/crt/posixc/mmakefile.src |  13 ++
+ developer/debug/test/crt/posixc/vfork_fd.c    | 151 ++++++++++++++++++
+ .../debug/test/crt/posixc/vfork_fd_thread.c   |  33 ++++
+ 18 files changed, 528 insertions(+), 99 deletions(-)
+ create mode 100644 developer/debug/test/crt/posixc/README.fd-inheritance
+ create mode 100644 developer/debug/test/crt/posixc/close_pipe_progress.c
+ create mode 100644 developer/debug/test/crt/posixc/vfork_fd.c
+ create mode 100644 developer/debug/test/crt/posixc/vfork_fd_thread.c
+
+diff --git a/compiler/crt/posixc/__fdesc.c b/compiler/crt/posixc/__fdesc.c
+index c70ce4f94..5fd3282dd 100644
+--- a/compiler/crt/posixc/__fdesc.c
++++ b/compiler/crt/posixc/__fdesc.c
+@@ -85,6 +85,43 @@ static fdesc __fd_reserved;
+    Possible implementation should look carefully at performance impact.
+ */
+ 
++/* Drop a reference after removing the descriptor from its table. IO teardown
++   is outside the table guard so another descriptor can unblock a pipe read. */
++void __fcb_release(fcb *f)
++{
++    BOOL last;
++    ObtainSemaphore(&f->ref_lock);
++    last = --f->opencount == 0;
++    ReleaseSemaphore(&f->ref_lock);
++    if (!last)
++        return;
++
++    __fcb_lock(f);
++    if (!(f->privflags & _FCB_DONTCLOSE_FH)) {
++        if (f->privflags & _FCB_ISDIR)
++            UnLock(f->handle);
++        else
++            Close(f->handle);
++    }
++    __fcb_unlock(f);
++    __flock_release(f);
++    FreeVec(f);
++}
++
++void __lock_fdtable(void)
++{
++    struct PosixCIntBase *base =
++        (struct PosixCIntBase *)__aros_getbase_PosixCBase();
++    FD_LOCK(base);
++}
++
++void __unlock_fdtable(void)
++{
++    struct PosixCIntBase *base =
++        (struct PosixCIntBase *)__aros_getbase_PosixCBase();
++    FD_UNLOCK(base);
++}
++
+ void __getfdarray(APTR *arrayptr, int *slotsptr)
+ {
+     struct PosixCIntBase *PosixCBase =
+@@ -203,7 +240,9 @@ void __setfdesc(register int fd, fdesc *desc)
+     if (fd > STDERR_FILENO && __fdlib_available(PosixCBase)) {
+         struct Library *FDBase = PosixCBase->PosixCFDBase;
+         if (desc)
+-            FD_SetData(fd, FD_OWNER_POSIXC, desc);
++            /* POSIXC operations use the current table, not owner hooks. A
++               table-local fdesc can die before another inherited reference. */
++            FD_SetData(fd, FD_OWNER_POSIXC, NULL);
+         else
+             FD_Free(fd, FD_OWNER_POSIXC);
+     }
+@@ -231,6 +270,7 @@ static int __getfdslot_from(int wanted_fd, int startfd)
+     struct PosixCIntBase *PosixCBase =
+         (struct PosixCIntBase *)__aros_getbase_PosixCBase();
+     LONG error;
++    fdesc *retired = NULL;
+ 
+     /* Hold the table guard across the grow/close below: the realloc+free
+        must not run while another Task is indexing the array. close() and
+@@ -283,15 +323,11 @@ static int __getfdslot_from(int wanted_fd, int startfd)
+     }
+     else if (FD_ARRAY(PosixCBase)[wanted_fd])
+     {
+-        /* The slot is grown above for an out-of-range wanted_fd (which is
+-           empty, so nothing is closed if that allocation fails); only an
+-           in-range, occupied slot is closed here.  The FD_Reserve() below then
+-           re-claims the very fd just freed, which does not realistically fail -
+-           so dup2()/open() do not lose wanted_fd on the common failure paths.
+-           A strictly-atomic guarantee would require splitting close() into
+-           "close file" + "release fd" to retain the reservation across the
+-           swap; see CRT_REVIEW.md (dup2 ENOMEM edge). */
+-        close(wanted_fd);
++        /* Detach atomically, but defer its possibly blocking DOS teardown
++           until the table guard has been released. Reserve the replacement
++           below before another lookup can choose this number. */
++        retired = FD_ARRAY(PosixCBase)[wanted_fd];
++        __setfdesc(wanted_fd, NULL);
+     }
+ 
+     /* Still under the lock: until the number is reserved, __getfirstfd() in
+@@ -303,22 +339,36 @@ static int __getfdslot_from(int wanted_fd, int startfd)
+         struct Library *FDBase = PosixCBase->PosixCFDBase;
+         /* A vfork child inherits the parent's descriptor table (__copy_fdarray);
+            those fd numbers are already reserved system-wide by the parent as
+-           FD_OWNER_POSIXC and are shared, not re-created.  Re-reserving them
+-           would fail and abort the child's posixc OpenLib (seen as a spurious
+-           ENOMEM from fork()).  Only reserve numbers not already owned by us. */
+-        if (FD_GetOwner(wanted_fd) != FD_OWNER_POSIXC) {
++           FD_OWNER_POSIXC. Each independent table retains one reservation;
++           pthreads borrowing the same table do not acquire another reference. */
++        if (FD_GetOwner(wanted_fd) == FD_OWNER_POSIXC) {
++            /* Independent tables may inherit a descriptor number. Retain its
++               reservation so closing either copy cannot invalidate the other.
++               Older fd.library versions cannot represent this ownership. */
++            if (FDBase->lib_Version < 51)
++                error = ENOSYS;
++            else
++                error = FD_Retain(wanted_fd, FD_OWNER_POSIXC);
++        } else
+             error = FD_Reserve(wanted_fd, FD_OWNER_POSIXC, NULL);
+-            if (error) {
+-                FD_UNLOCK(PosixCBase);
+-                __set_errno(PosixCBase, error);
+-                return -1;
++        if (error) {
++            FD_UNLOCK(PosixCBase);
++            if (retired) {
++                __fcb_release(retired->fcb);
++                __free_fdesc(retired);
+             }
++            __set_errno(PosixCBase, error);
++            return -1;
+         }
+     }
+ 
+     FD_ARRAY(PosixCBase)[wanted_fd] = FD_RESERVED;
+ 
+     FD_UNLOCK(PosixCBase);
++    if (retired) {
++        __fcb_release(retired->fcb);
++        __free_fdesc(retired);
++    }
+     return wanted_fd;
+ }
+ 
+@@ -406,6 +456,7 @@ int __open(int wanted_fd, const char *pathname, int flags, int mode)
+     cblock = AllocVec(sizeof(fcb), MEMF_ANY | MEMF_CLEAR);
+     if (!cblock) { D(bug("__open: no memory [1]\n")); goto err; }
+     InitSemaphore(&cblock->io_lock);
++    InitSemaphore(&cblock->ref_lock);
+     currdesc = __alloc_fdesc();
+     if (!currdesc) { D(bug("__open: no memory [2]\n")); goto err; }
+     currdesc->fdflags = 0;
+@@ -675,8 +726,11 @@ int __init_stdfiles(struct PosixCIntBase *PosixCBase)
+ 
+     infcb->handle = Input();
+     InitSemaphore(&infcb->io_lock);
++    InitSemaphore(&infcb->ref_lock);
+     InitSemaphore(&outfcb->io_lock);
++    InitSemaphore(&outfcb->ref_lock);
+     InitSemaphore(&errfcb->io_lock);
++    InitSemaphore(&errfcb->ref_lock);
+ 
+     infcb->flags  = O_RDONLY;
+     infcb->opencount = 1;
+@@ -734,16 +788,21 @@ static int __copy_fdarray(fdesc **__src_fd_array, int fd_slots)
+             if(__getfdslot(i) != i)
+                 return 0;
+ 
+-            if((FD_ARRAY(PosixCBase)[i] = __alloc_fdesc()) == NULL)
++            if((FD_ARRAY(PosixCBase)[i] = __alloc_fdesc()) == NULL) {
++                /* __getfdslot already retained this number, but there is no
++                   table entry for __exit_fd to release after setup fails. */
++                if (i > STDERR_FILENO && PosixCBase->PosixCFDBase) {
++                    struct Library *FDBase = PosixCBase->PosixCFDBase;
++                    FD_Free(i, FD_OWNER_POSIXC);
++                }
+                 return 0;
++            }
+ 
+             FD_ARRAY(PosixCBase)[i]->fdflags = __src_fd_array[i]->fdflags;
+             FD_ARRAY(PosixCBase)[i]->fcb = __src_fd_array[i]->fcb;
+             /* The source (parent) may still be using this fcb - bump its
+                shared reference count atomically. */
+-            __fcb_lock(FD_ARRAY(PosixCBase)[i]->fcb);
+-            FD_ARRAY(PosixCBase)[i]->fcb->opencount++;
+-            __fcb_unlock(FD_ARRAY(PosixCBase)[i]->fcb);
++            __fcb_addref(FD_ARRAY(PosixCBase)[i]->fcb);
+         }
+     }
+ 
+@@ -753,7 +812,7 @@ static int __copy_fdarray(fdesc **__src_fd_array, int fd_slots)
+ int __init_fd(struct PosixCIntBase *PosixCBase)
+ {
+     struct PosixCIntBase *pPosixCBase =
+-        (struct PosixCIntBase *)__GM_GetBaseParent(PosixCBase);
++        __posixc_parent_base(PosixCBase);
+     struct Task *task = FindTask(NULL);
+ 
+     D(bug("Found parent PosixCBase %p with flags 0x%x\n",
+@@ -799,7 +858,12 @@ int __init_fd(struct PosixCIntBase *PosixCBase)
+     if (pPosixCBase && (pPosixCBase->flags & (VFORK_PARENT | EXEC_PARENT)))
+     {
+         /* VFORK_PARENT use case - child manipulates file descriptors prior to calling exec* */
+-        int res = __copy_fdarray(pPosixCBase->fd_array, pPosixCBase->fd_slots);
++        int res;
++        /* A pthread base borrows its Process' table. Its own fd_array is
++           empty, so copy from the resolved owner and guard concurrent growth. */
++        FD_LOCK(pPosixCBase);
++        res = __copy_fdarray(FD_ARRAY(pPosixCBase), FD_SLOTS(pPosixCBase));
++        FD_UNLOCK(pPosixCBase);
+ 
+         if (res && (pPosixCBase->flags & EXEC_PARENT) &&
+             FD_SLOTS(PosixCBase) > STDIN_FILENO &&
+diff --git a/compiler/crt/posixc/__fdesc.h b/compiler/crt/posixc/__fdesc.h
+index 47937505a..77ab5015a 100644
+--- a/compiler/crt/posixc/__fdesc.h
++++ b/compiler/crt/posixc/__fdesc.h
+@@ -30,6 +30,8 @@ typedef struct _fcb
+        state and are not safe for concurrent use, so read/write serialise
+        on this. Initialised at fcb creation. */
+     struct SignalSemaphore io_lock;
++    /* Never held across DOS IO: table snapshots must not wait for a reader. */
++    struct SignalSemaphore ref_lock;
+     /* flock(): an advisory lock belongs to the open file description, so it
+        is kept here and released when the last descriptor is closed. Guarded
+        by the flock registry lock (flock.c), not by io_lock. */
+@@ -54,6 +56,14 @@ typedef struct _fcb
+ static inline void __fcb_lock(fcb *f)   { if (f) ObtainSemaphore(&f->io_lock); }
+ static inline void __fcb_unlock(fcb *f) { if (f) ReleaseSemaphore(&f->io_lock); }
+ 
++static inline void __fcb_addref(fcb *f)
++{
++    ObtainSemaphore(&f->ref_lock);
++    f->opencount++;
++    ReleaseSemaphore(&f->ref_lock);
++}
++void __fcb_release(fcb *f);
++
+ /* privflags */
+ #define _FCB_ISDIR        ((unsigned int)1<<0)
+ #define _FCB_DONTCLOSE_FH ((unsigned int)1<<1)
+@@ -83,6 +93,9 @@ typedef struct _fdesc
+ } fdesc;
+ 
+ struct PosixCIntBase;
++/* Pin table entries while copying or destroying them. Recursive per task. */
++void __lock_fdtable(void);
++void __unlock_fdtable(void);
+ int __getfdslots(void);
+ void __getfdarray(APTR *arrayptr, int *slotsptr);
+ void __setfdarray(APTR array, int slots);
+diff --git a/compiler/crt/posixc/__posixc_intbase.h b/compiler/crt/posixc/__posixc_intbase.h
+index b5ff0ba0e..c1f9435f7 100644
+--- a/compiler/crt/posixc/__posixc_intbase.h
++++ b/compiler/crt/posixc/__posixc_intbase.h
+@@ -149,6 +149,9 @@ struct PosixCIntBase {
+    process until execve() is called. */
+ #define PRETEND_CHILD 0x00000004
+ 
++BOOL __posixc_set_vfork_parent(struct PosixCIntBase *parent);
++struct PosixCIntBase *__posixc_parent_base(struct PosixCIntBase *base);
++
+ /* __threadhook.c: picks the malloc pool of the stdc bases this task opens */
+ void __posixc_inherit_mempool(struct StdCBase *StdCBase, int inherit);
+ 
+diff --git a/compiler/crt/posixc/__posixc_nixmain.c b/compiler/crt/posixc/__posixc_nixmain.c
+index fcee85bd3..acf8a003e 100644
+--- a/compiler/crt/posixc/__posixc_nixmain.c
++++ b/compiler/crt/posixc/__posixc_nixmain.c
+@@ -126,7 +126,7 @@ int __posixc_nixmain(int (*main)(int argc, char *argv[]), int argc, char *argv[]
+        we avoid it.
+        The cloning does not need to be performed if flags of parent have VFORK_PARENT
+        or EXEC_PARENT flags */
+-    pPosixCBase = __GM_GetBaseParent(PosixCBase);
++    pPosixCBase = __posixc_parent_base(PosixCBase);
+     D(bug("__posixc_nixmain: pPosixCBase = %x, Task=%x\n", pPosixCBase, FindTask(NULL)));
+     if (!pPosixCBase || !(pPosixCBase->flags & (VFORK_PARENT | EXEC_PARENT)))
+     {
+diff --git a/compiler/crt/posixc/__threadhook.c b/compiler/crt/posixc/__threadhook.c
+index 907ecab17..3aabaf3ae 100644
+--- a/compiler/crt/posixc/__threadhook.c
++++ b/compiler/crt/posixc/__threadhook.c
+@@ -75,6 +75,25 @@ extern APTR TaskResBase;
+ /* Holds POSIXC_THREAD_OPENING while posixc_thread_enter() opens the base, so
+    __posixc_publish_stdbases() knows the opener is a worker. */
+ static LONG __posixc_threadbase_slot;
++static LONG __posixc_vfork_parent_slot;
++
++/* Absolute-linked callers and the worker's pertaskbase need not be the same
++   base. The launcher supplies the actual spawning context during OpenLib. */
++BOOL __posixc_set_vfork_parent(struct PosixCIntBase *parent)
++{
++    if (__posixc_vfork_parent_slot <= 0)
++        return FALSE;
++    return SetTaskStorageSlot(__posixc_vfork_parent_slot, (IPTR)parent);
++}
++
++struct PosixCIntBase *__posixc_parent_base(struct PosixCIntBase *base)
++{
++    struct PosixCIntBase *parent = __posixc_vfork_parent_slot > 0
++        ? (struct PosixCIntBase *)GetTaskStorageSlot(__posixc_vfork_parent_slot)
++        : NULL;
++    return parent ? parent : (struct PosixCIntBase *)__GM_GetBaseParent(base);
++}
++
+ #define POSIXC_THREAD_OPENING ((IPTR)1)
+ 
+ static void posixc_thread_enter(void)
+@@ -141,6 +160,9 @@ static int __posixc_threadhook_init(struct PosixCIntBase *PosixCBase)
+ {
+     struct CRTThreadHooks *reg = __get_threadhooks(TRUE);
+ 
++    if (__posixc_vfork_parent_slot <= 0)
++        __posixc_vfork_parent_slot = AllocTaskStorageSlot();
++
+     if (!reg)
+         return TRUE;  /* Non-fatal: workers simply won't get a CRT base. */
+ 
+@@ -166,8 +188,13 @@ static void __posixc_threadhook_expunge(struct PosixCIntBase *PosixCBase)
+ {
+     struct CRTThreadHooks *reg = __get_threadhooks(FALSE);
+ 
+-    if (!reg)
++    if (!reg) {
++        if (__posixc_vfork_parent_slot > 0) {
++            FreeTaskStorageSlot(__posixc_vfork_parent_slot);
++            __posixc_vfork_parent_slot = 0;
++        }
+         return;
++    }
+ 
+     ObtainSemaphore(&reg->th_Sem);
+     if (__posixc_threadhook.th_Node.mln_Succ)
+@@ -175,6 +202,11 @@ static void __posixc_threadhook_expunge(struct PosixCIntBase *PosixCBase)
+         Remove((struct Node *)&__posixc_threadhook.th_Node);
+         __posixc_threadhook.th_Node.mln_Succ = NULL;
+     }
++    if (__posixc_vfork_parent_slot > 0)
++    {
++        FreeTaskStorageSlot(__posixc_vfork_parent_slot);
++        __posixc_vfork_parent_slot = 0;
++    }
+     if (__posixc_threadbase_slot > 0)
+     {
+         FreeTaskStorageSlot(__posixc_threadbase_slot);
+@@ -216,7 +248,7 @@ static int __posixc_publish_stdbases(struct PosixCIntBase *PosixCBase)
+        the absolute case __posixc_startup() overwrites the fields afterwards, so
+        behaviour there is unchanged. */
+     struct PosixCIntBase *pPosixCBase =
+-        (struct PosixCIntBase *)__GM_GetBaseParent(PosixCBase);
++        __posixc_parent_base(PosixCBase);
+     BOOL worker = __posixc_threadbase_slot > 0
+         && GetTaskStorageSlot(__posixc_threadbase_slot) == POSIXC_THREAD_OPENING;
+ 
+diff --git a/compiler/crt/posixc/__vfork.c b/compiler/crt/posixc/__vfork.c
+index dd6154a9b..ddd8ee0d3 100644
+--- a/compiler/crt/posixc/__vfork.c
++++ b/compiler/crt/posixc/__vfork.c
+@@ -152,8 +152,20 @@ LONG launcher()
+         return -1;
+     }
+ 
++    /* GetParentTaskStorageSlot can name a worker's different CRT base. Tell
++       OpenLib which base actually issued this vfork before it copies fds. */
++    if (!__posixc_set_vfork_parent(udata->parent_posixcbase))
++    {
++        FreeSignal(child_signal);
++        udata->child_errno = ENOMEM;
++        SETCHILDSTATE(CHILD_STATE_SETUP_FAILED);
++        Signal(udata->parent, 1 << udata->parent_signal);
++        return -1;
++    }
++
+     /* TODO: Can we avoid opening posixc.library for child process? */
+     PosixCBase = (struct PosixCIntBase *)OpenLibrary((STRPTR) "posixc.library", 0);
++    __posixc_set_vfork_parent(NULL);
+     if (PosixCBase)
+     {
+         PosixCBase->PosixCBase.StdCBase = (struct StdCBase *)OpenLibrary((STRPTR) "stdc.library", 0);
+diff --git a/compiler/crt/posixc/close.c b/compiler/crt/posixc/close.c
+index 96c3d3559..66eea7f9e 100644
+--- a/compiler/crt/posixc/close.c
++++ b/compiler/crt/posixc/close.c
+@@ -50,12 +50,16 @@
+ {
+     fdesc *fdesc;
+ 
++    /* A concurrent vfork copy pins entries through this same guard. Keep
++       removal and destruction atomic with respect to that snapshot. */
++    __lock_fdtable();
+     if (!(fdesc = __getfdesc(fd)))
+     {
+         /* Not a local posixc file descriptor: dispatch to the owning
+            subsystem's close hook (e.g. a bsdsocket socket).  The owner
+            releases its own fd.library reservation. */
+         APTR data;
++        __unlock_fdtable();
+         const struct fd_hooks *hooks = __getfdhooks(fd, &data);
+         if (hooks && hooks->fdh_close)
+         {
+@@ -72,51 +76,13 @@
+         return -1;
+     }
+ 
+-    /* Serialise the reference-count decrement and the final teardown
+-       against other Tasks sharing this fcb. When the count reaches zero
+-       no other Task holds a reference, so releasing the lock immediately
+-       before FreeVec() is safe. */
+-    __fcb_lock(fdesc->fcb);
+-    if (--fdesc->fcb->opencount == 0)
+-    {
+-        /* Due to a *stupid* behaviour of the dos.library we cannot handle closing failures cleanly :-(
+-        if (
+-            !(fdesc->fcb->privflags & _FCB_DONTCLOSE_FH) &&
+-            !Close(fdesc->fh)
+-        )
+-        {
+-            fdesc->opencount++;
+-            errno = __stdc_ioerr2errno(IoErr());
+-
+-            return -1;
+-        }
+-        */
+-        /* FIXME: Damn dos.library! We cannot report the error code correctly! This oughta change someday... */
+-        /* Since the dos.library destroys the file handle anyway, even if the closing fails, we cannot
+-           report the error code correctly, so just close the file and get out of here */
+-
+-        if (!(fdesc->fcb->privflags & _FCB_DONTCLOSE_FH))
+-        {
+-            // don't close directories because we don't Open() them.
+-            if (fdesc->fcb->privflags & _FCB_ISDIR)
+-            {
+-                UnLock(fdesc->fcb->handle);
+-            }
+-            else
+-            {
+-                Close(fdesc->fcb->handle);
+-            }
+-        }
+-
+-        __fcb_unlock(fdesc->fcb);
+-        __flock_release(fdesc->fcb);
+-        FreeVec(fdesc->fcb);
+-    }
+-    else
+-        __fcb_unlock(fdesc->fcb);
+-
+-    __free_fdesc(fdesc);
++    /* Unpublish under the snapshot guard, but do not hold the table across
++       a potentially blocking final DOS close or shared-handle IO lock. */
++    fcb *file = fdesc->fcb;
+     __setfdesc(fd, NULL);
++    __unlock_fdtable();
++    __fcb_release(file);
++    __free_fdesc(fdesc);
+ 
+     return 0;
+ } /* close */
+diff --git a/compiler/crt/posixc/closedir.c b/compiler/crt/posixc/closedir.c
+index 995163332..525186088 100644
+--- a/compiler/crt/posixc/closedir.c
++++ b/compiler/crt/posixc/closedir.c
+@@ -47,33 +47,15 @@
+ 
+ ******************************************************************************/
+ {
+-    fdesc *desc;
+-
+     if (!dir)
+     {
+         errno = EFAULT;
+         return -1;
+     }
+ 
+-    desc = __getfdesc(dir->fd);
+-    if (!desc)
+-    {
+-        errno = EBADF;
++    /* close() removes the descriptor atomically with table snapshots. */
++    if (close(dir->fd) < 0)
+         return -1;
+-    }
+-
+-    __fcb_lock(desc->fcb);
+-    if (--desc->fcb->opencount == 0)
+-    {
+-        UnLock(desc->fcb->handle);
+-        __fcb_unlock(desc->fcb);
+-        __flock_release(desc->fcb);
+-        FreeVec(desc->fcb);
+-    }
+-    else
+-        __fcb_unlock(desc->fcb);
+-    __free_fdesc(desc);
+-    __setfdesc(dir->fd, NULL);
+ 
+     FreeDosObject(DOS_FIB, dir->priv);
+     free(dir);
+diff --git a/compiler/crt/posixc/dup2.c b/compiler/crt/posixc/dup2.c
+index 4081cfde1..77eaa1297 100644
+--- a/compiler/crt/posixc/dup2.c
++++ b/compiler/crt/posixc/dup2.c
+@@ -92,6 +92,8 @@ static int duplicate_fd(int oldfd, int newfd, int first_free)
+ {
+     fdesc *oldfdesc, *newfdesc;
+ 
++    /* Pin the source before concurrent close can remove it. */
++    __lock_fdtable();
+     /* Fail if old FD is invalid */
+     oldfdesc = __getfdesc(oldfd);
+     if (!oldfdesc)
+@@ -100,6 +102,7 @@ static int duplicate_fd(int oldfd, int newfd, int first_free)
+            Duplicate it through the owner's hook, which installs the same
+            object at newfd and reserves newfd in fd.library. */
+         APTR data;
++        __unlock_fdtable();
+         const struct fd_hooks *hooks = __getfdhooks(oldfd, &data);
+         if (hooks && hooks->fdh_dup)
+         {
+@@ -123,13 +126,16 @@ static int duplicate_fd(int oldfd, int newfd, int first_free)
+     }
+ 
+     /* Do nothing if FDs are identical */
+-    if (!first_free && oldfd == newfd)
++    if (!first_free && oldfd == newfd) {
++        __unlock_fdtable();
+         return newfd;
++    }
+ 
+     /* Allocate new FD or fail */
+     newfdesc = __alloc_fdesc();
+     if (!newfdesc)
+     {
++        __unlock_fdtable();
+         errno = ENOMEM;
+         return -1;
+     }
+@@ -137,6 +143,8 @@ static int duplicate_fd(int oldfd, int newfd, int first_free)
+     /* Initialise new FD */
+     newfdesc->fdflags = 0;
+     newfdesc->fcb = oldfdesc->fcb;
++    __fcb_addref(newfdesc->fcb);
++    __unlock_fdtable();
+ 
+     /* Put new FD into its slot (and deallocate any FD previously there) */
+     int gotfd = first_free ? __getfreefdslot(newfd) : __getfdslot(newfd);
+@@ -144,15 +152,11 @@ static int duplicate_fd(int oldfd, int newfd, int first_free)
+     {
+         /* Reservation failed: release the descriptor we just allocated so it
+            is not leaked. errno was set by __getfdslot(). */
++        __fcb_release(newfdesc->fcb);
+         __free_fdesc(newfdesc);
+         return -1;
+     }
+ 
+-    /* Bumping the shared fcb's reference count must be atomic against a
+-       concurrent close() of another descriptor onto the same fcb. */
+-    __fcb_lock(newfdesc->fcb);
+-    newfdesc->fcb->opencount++;
+-    __fcb_unlock(newfdesc->fcb);
+     __setfdesc(gotfd, newfdesc);
+ 
+     return gotfd;
+diff --git a/compiler/crt/posixc/opendir.c b/compiler/crt/posixc/opendir.c
+index a689a479f..f1e38e620 100644
+--- a/compiler/crt/posixc/opendir.c
++++ b/compiler/crt/posixc/opendir.c
+@@ -127,6 +127,7 @@
+         goto err4;
+     }
+     InitSemaphore(&cblock->io_lock);
++    InitSemaphore(&cblock->ref_lock);
+     desc = __alloc_fdesc();
+     if(!desc)
+     {
+diff --git a/compiler/crt/posixc/pipe.c b/compiler/crt/posixc/pipe.c
+index 9fcc42c1a..a8b3254dd 100644
+--- a/compiler/crt/posixc/pipe.c
++++ b/compiler/crt/posixc/pipe.c
+@@ -102,7 +102,9 @@
+     }
+ 
+     InitSemaphore(&rfcb->io_lock);
++    InitSemaphore(&rfcb->ref_lock);
+     InitSemaphore(&wfcb->io_lock);
++    InitSemaphore(&wfcb->ref_lock);
+ 
+     rfd = __getfreefdslot(0);
+     if (rfd < 0)
+diff --git a/compiler/crt/posixc/posixc.conf b/compiler/crt/posixc/posixc.conf
+index 76046a6e7..fef238edd 100644
+--- a/compiler/crt/posixc/posixc.conf
++++ b/compiler/crt/posixc/posixc.conf
+@@ -1,5 +1,5 @@
+ ##begin config
+-version 0.48
++version 0.49
+ basename PosixC
+ libbasetypeextern struct PosixCBase
+ libbasetype struct PosixCIntBase
+diff --git a/compiler/crt/posixc/umask.c b/compiler/crt/posixc/umask.c
+index 2a1ce5502..81a544426 100644
+--- a/compiler/crt/posixc/umask.c
++++ b/compiler/crt/posixc/umask.c
+@@ -49,7 +49,7 @@ static int __umask_init(struct PosixCIntBase *PosixCBase)
+ {
+     struct PosixCIntBase *pPosixCBase;
+ 
+-    pPosixCBase = __GM_GetBaseParent(PosixCBase);
++    pPosixCBase = __posixc_parent_base(PosixCBase);
+ 
+     /* TODO: Implement umask() properly
+        Currently information is not used in any of the related functions
+diff --git a/developer/debug/test/crt/posixc/README.fd-inheritance b/developer/debug/test/crt/posixc/README.fd-inheritance
+new file mode 100644
+index 000000000..459faf800
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/README.fd-inheritance
+@@ -0,0 +1,17 @@
++Build test-crt-posixc-general, test-crt-posixc-vfork-fd-thread and
++test-crt-posixc-close-pipe-progress.
++
++Run fd_reservation, vfork_context, vfork_fd and vfork_fd_thread without arguments.
++Each program returns zero on success. The descriptor matrix runs nofork,
++vfork/_exit, inherited-byte, exec and CLOEXEC cases in one invocation. It locates
++itself through PROGDIR and argv[0]. waitpid uses bounded WNOHANG polling and logs
++errno immediately on failure. Byte and EOF checks run after child exit and after
++the parent closes its remaining writer.
++
++close_pipe_progress checks that closing a duplicate reader does not lock the
++table behind blocking pipe IO. A delayed direct-DOS writer releases the reader
++on the old lock implementation too.
++
++These tests do not qualify concurrent entry into the shared pretend-child CRT
++context, forced termination, process-tree cancellation or concurrent IO versus
++close of the same descriptor.
+diff --git a/developer/debug/test/crt/posixc/close_pipe_progress.c b/developer/debug/test/crt/posixc/close_pipe_progress.c
+new file mode 100644
+index 000000000..da2f42140
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/close_pipe_progress.c
+@@ -0,0 +1,136 @@
++/* Closing a duplicate must not block a writer behind the descriptor table. */
++#include <pthread.h>
++#include <stdatomic.h>
++#include <unistd.h>
++#include <time.h>
++#include <stdio.h>
++#include <proto/dos.h>
++#include "test.h"
++
++extern int __get_default_file(int, long *);
++
++static int channel[2] = {-1, -1};
++static int duplicate = -1;
++static BPTR raw_writer;
++static atomic_int reading;
++static atomic_int closing;
++static long close_ms;
++static int close_rc, write_rc, read_rc;
++static pthread_t threads[4];
++static unsigned int started;
++
++static long now_ms(void)
++{
++    struct timespec now;
++
++    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
++        return -1;
++    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static void *reader(void *unused)
++{
++    char byte;
++
++    (void)unused;
++    atomic_store(&reading, 1);
++    read_rc = read(channel[0], &byte, 1);
++    return NULL;
++}
++
++static void *closer(void *unused)
++{
++    long start;
++    long end;
++
++    (void)unused;
++    start = now_ms();
++    atomic_store(&closing, 1);
++    close_rc = close(duplicate);
++    if (close_rc == 0)
++        duplicate = -1;
++    end = now_ms();
++    close_ms = start >= 0 && end >= start ? end - start : -1;
++    return NULL;
++}
++
++static void *writer(void *unused)
++{
++    (void)unused;
++    write_rc = write(channel[1], "W", 1);
++    return NULL;
++}
++
++static void *rescue(void *unused)
++{
++    (void)unused;
++    Delay(30);
++    Write(raw_writer, (APTR)"R", 1);
++    return NULL;
++}
++
++static int wait_ready(atomic_int *flag)
++{
++    unsigned int polls;
++
++    for (polls = 0; polls < 300; ++polls)
++    {
++        if (atomic_load(flag))
++            return 0;
++        Delay(1);
++    }
++    return -1;
++}
++
++void cleanup(void)
++{
++    unsigned int i;
++
++    /* Rescue starts first and bypasses posixc, including its table lock. */
++    for (i = 0; i < started; ++i)
++        pthread_join(threads[i], NULL);
++    started = 0;
++    if (duplicate >= 0)
++    {
++        close(duplicate);
++        duplicate = -1;
++    }
++    for (i = 0; i < 2; ++i)
++    {
++        if (channel[i] >= 0)
++        {
++            close(channel[i]);
++            channel[i] = -1;
++        }
++    }
++}
++
++int main(void)
++{
++    long handle = 0;
++
++    TEST(pipe(channel) == 0);
++    duplicate = dup(channel[0]);
++    TEST(duplicate >= 0);
++    TEST(__get_default_file(channel[1], &handle) == 0);
++    raw_writer = (BPTR)handle;
++    TEST(pthread_create(&threads[started], NULL, rescue, NULL) == 0);
++    ++started;
++    TEST(pthread_create(&threads[started], NULL, reader, NULL) == 0);
++    ++started;
++    TEST(wait_ready(&reading) == 0);
++    Delay(5);
++    TEST(pthread_create(&threads[started], NULL, closer, NULL) == 0);
++    ++started;
++    TEST(wait_ready(&closing) == 0);
++    Delay(3);
++    TEST(pthread_create(&threads[started], NULL, writer, NULL) == 0);
++    ++started;
++    cleanup();
++    printf("close=%d duration=%ldms read=%d write=%d\n",
++        close_rc, close_ms, read_rc, write_rc);
++    TEST(close_rc == 0);
++    TEST(close_ms >= 0 && close_ms < 300);
++    TEST(read_rc == 1 && write_rc == 1);
++    return OK;
++}
+diff --git a/developer/debug/test/crt/posixc/mmakefile.src b/developer/debug/test/crt/posixc/mmakefile.src
+index 0b82746fd..c97cecfbd 100644
+--- a/developer/debug/test/crt/posixc/mmakefile.src
++++ b/developer/debug/test/crt/posixc/mmakefile.src
+@@ -16,6 +16,7 @@ POSIXCTESTFILES := \
+         fchmod \
+         fcntl \
+         fd_reservation \
++        vfork_fd \
+         flock \
+         flock_description \
+         fsync \
+@@ -194,3 +195,15 @@ USER_INCLUDES := -I$(SRCDIR)/$(CURDIR)/..
+ USER_INCLUDES := -I$(SRCDIR)/$(CURDIR)/..
+ USER_CPPFLAGS := -D_GNU_SOURCE
+ %build_prog mmake=test-crt-posixc-stdio-closed progname=stdio_closed files=stdio_closed targetdir=$(EXEDIR) uselibs="pthread"
++
++# Finite process inheritance and table-lifetime regressions.
++#MM- test-crt-posixc : test-crt-posixc-vfork-fd-thread test-crt-posixc-close-pipe-progress
++#MM test-crt-posixc-vfork-fd-thread : includes linklibs
++#MM test-crt-posixc-close-pipe-progress : includes linklibs
++
++USER_INCLUDES := -I$(SRCDIR)/$(CURDIR)/..
++USER_CPPFLAGS := -D_GNU_SOURCE
++%build_prog mmake=test-crt-posixc-vfork-fd-thread \
++    progname=vfork_fd_thread files=vfork_fd_thread targetdir=$(EXEDIR) uselibs="pthread"
++%build_prog mmake=test-crt-posixc-close-pipe-progress \
++    progname=close_pipe_progress files=close_pipe_progress targetdir=$(EXEDIR) uselibs="pthread"
+diff --git a/developer/debug/test/crt/posixc/vfork_fd.c b/developer/debug/test/crt/posixc/vfork_fd.c
+new file mode 100644
+index 000000000..99a0f82bc
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/vfork_fd.c
+@@ -0,0 +1,151 @@
++/* Self-contained descriptor inheritance matrix. */
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <proto/dos.h>
++#include "test.h"
++
++static int descriptors[2] = {-1, -1};
++static pid_t pending_child = -1;
++
++void cleanup(void)
++{
++    int i;
++
++    for (i = 0; i < 2; ++i)
++    {
++        if (descriptors[i] >= 0)
++        {
++            close(descriptors[i]);
++            descriptors[i] = -1;
++        }
++    }
++    if (pending_child > 0 && waitpid(pending_child, NULL, WNOHANG) == pending_child)
++        pending_child = -1;
++}
++
++static int wait_child(int *status)
++{
++    unsigned int polls;
++
++    for (polls = 0; polls < 300; ++polls)
++    {
++        pid_t waited = waitpid(pending_child, status, WNOHANG);
++        int saved_errno = errno;
++
++        if (waited == pending_child)
++        {
++            pending_child = -1;
++            return 0;
++        }
++        if (waited < 0)
++        {
++            printf("waitpid failed: errno=%d\n", saved_errno);
++            return -1;
++        }
++        Delay(1);
++    }
++    puts("waitpid timed out");
++    return -1;
++}
++
++static int child_main(char **argv)
++{
++    int reader = atoi(argv[2]);
++    int writer = atoi(argv[3]);
++    int result;
++    int saved_errno;
++
++    errno = 0;
++    result = fcntl(reader, F_GETFD);
++    saved_errno = errno;
++    TEST(result == -1 && saved_errno == EBADF);
++    errno = 0;
++    result = fcntl(writer, F_GETFD);
++    saved_errno = errno;
++    TEST(result == -1 && saved_errno == EBADF);
++    return OK;
++}
++
++static int run_case(int mode, const char *self)
++{
++    char reader[24];
++    char writer[24];
++    int status = -1;
++    int result;
++    int saved_errno;
++    unsigned char byte = 0;
++
++    TEST(pipe(descriptors) == 0);
++    snprintf(reader, sizeof(reader), "%d", descriptors[0]);
++    snprintf(writer, sizeof(writer), "%d", descriptors[1]);
++    if (mode == 4)
++    {
++        TEST(fcntl(descriptors[1], F_SETFD, FD_CLOEXEC) == 0);
++    }
++
++    if (mode != 0)
++    {
++        pid_t child = vfork();
++        if (child == 0)
++        {
++            if (mode == 1)
++                _exit(0);
++            if (mode == 2)
++                _exit(write(descriptors[1], "X", 1) == 1 ? 0 : 122);
++            close(descriptors[0]);
++            if (mode != 4)
++                close(descriptors[1]);
++            execl(self, self, "--child", reader, writer, (char *)NULL);
++            _exit(111);
++        }
++        TEST(child > 0);
++        pending_child = child;
++        TEST(wait_child(&status) == 0);
++        TEST(WIFEXITED(status));
++        TEST(WEXITSTATUS(status) == 0);
++    }
++
++    TEST(fcntl(descriptors[0], F_GETFD) >= 0);
++    TEST(fcntl(descriptors[1], F_GETFD) >= 0);
++    errno = 0;
++    result = close(descriptors[1]);
++    saved_errno = errno;
++    printf("mode=%d close=%d errno=%d\n", mode, result, saved_errno);
++    TEST(result == 0);
++    descriptors[1] = -1;
++
++    /* The child was reaped and the sole remaining writer has been closed. */
++    if (mode == 2)
++    {
++        TEST(read(descriptors[0], &byte, 1) == 1);
++        TEST(byte == 'X');
++    }
++    TEST(read(descriptors[0], &byte, 1) == 0);
++    cleanup();
++    return OK;
++}
++
++int main(int argc, char **argv)
++{
++    char self[512];
++    const char *filename;
++    int mode;
++    int length;
++
++    if (argc == 4 && strcmp(argv[1], "--child") == 0)
++        return child_main(argv);
++    filename = (const char *)FilePart((CONST_STRPTR)argv[0]);
++    TEST(filename != NULL && filename[0] != '\0');
++    length = snprintf(self, sizeof(self), "PROGDIR:%s", filename);
++    TEST(length >= 0 && (size_t)length < sizeof(self));
++    for (mode = 0; mode < 5; ++mode)
++    {
++        TEST(run_case(mode, self) == OK);
++    }
++    return OK;
++}
+diff --git a/developer/debug/test/crt/posixc/vfork_fd_thread.c b/developer/debug/test/crt/posixc/vfork_fd_thread.c
+new file mode 100644
+index 000000000..cc418e9ed
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/vfork_fd_thread.c
+@@ -0,0 +1,33 @@
++/* Run the complete descriptor matrix from a pthread. */
++#define main matrix_main
++#include "vfork_fd.c"
++#undef main
++#include <pthread.h>
++#include <stdint.h>
++
++struct input
++{
++    int argc;
++    char **argv;
++};
++
++static void *worker(void *raw)
++{
++    struct input *input = raw;
++
++    return (void *)(intptr_t)matrix_main(input->argc, input->argv);
++}
++
++int main(int argc, char **argv)
++{
++    struct input input = {argc, argv};
++    pthread_t thread;
++    void *result;
++
++    if (argc == 4 && strcmp(argv[1], "--child") == 0)
++        return child_main(argv);
++    TEST(pthread_create(&thread, NULL, worker, &input) == 0);
++    TEST(pthread_join(thread, &result) == 0);
++    TEST((int)(intptr_t)result == OK);
++    return OK;
++}
+-- 
+2.54.0 (Apple Git-157)
+

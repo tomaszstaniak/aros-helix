@@ -1,0 +1,380 @@
+From 1b19b235427168d5527ee5400117285ee1aa93bb Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 01:07:55 +0100
+Subject: [PATCH] posixc: reserve and publish duplicated descriptors atomically
+
+---
+ compiler/crt/posixc/__fdesc.c                 |  18 ++-
+ compiler/crt/posixc/__fdesc.h                 |   2 +-
+ compiler/crt/posixc/dup.c                     |   2 +-
+ compiler/crt/posixc/dup2.c                    |  15 +-
+ compiler/crt/posixc/fcntl.c                   |  30 +---
+ .../debug/test/crt/posixc/fcntl_duplicate.c   | 144 ++++++++++++++++++
+ developer/debug/test/crt/posixc/mmakefile.src |   1 +
+ 7 files changed, 176 insertions(+), 36 deletions(-)
+ create mode 100644 developer/debug/test/crt/posixc/fcntl_duplicate.c
+
+diff --git a/compiler/crt/posixc/__fdesc.c b/compiler/crt/posixc/__fdesc.c
+index 5fd3282dd..4ce9df9f6 100644
+--- a/compiler/crt/posixc/__fdesc.c
++++ b/compiler/crt/posixc/__fdesc.c
+@@ -23,6 +23,8 @@
+ #include <stdlib.h>
+ #include <unistd.h>
+ #include <errno.h>
++#include <limits.h>
++#include <stdint.h>
+ 
+ #include "__fdesc.h"
+ #include "__dos64.h"
+@@ -271,6 +273,7 @@ static int __getfdslot_from(int wanted_fd, int startfd)
+         (struct PosixCIntBase *)__aros_getbase_PosixCBase();
+     LONG error;
+     fdesc *retired = NULL;
++    BOOL first_free = wanted_fd == __FD_FIRSTFREE;
+ 
+     /* Hold the table guard across the grow/close below: the realloc+free
+        must not run while another Task is indexing the array. close() and
+@@ -278,13 +281,20 @@ static int __getfdslot_from(int wanted_fd, int startfd)
+        recursive SignalSemaphore permits. */
+     FD_LOCK(PosixCBase);
+ 
+-    if (wanted_fd == __FD_FIRSTFREE)
++retry:
++    if (first_free)
+         wanted_fd = __getfirstfd(startfd);
+ 
+     if (wanted_fd>=FD_SLOTS(PosixCBase))
+     {
+         void *tmp;
+ 
++        if (wanted_fd == INT_MAX || (size_t)wanted_fd >= SIZE_MAX / sizeof(fdesc *)) {
++            FD_UNLOCK(PosixCBase);
++            __set_errno(PosixCBase, EMFILE);
++            return -1;
++        }
++
+         /* Note: internalpool is created with MEMF_CLEAR (see __posixc_init.c),
+            so AllocPooled() returns zeroed memory - the slots above the copied
+            range are already NULL. Do not call memset()/other stdc helpers
+@@ -341,7 +351,7 @@ static int __getfdslot_from(int wanted_fd, int startfd)
+            those fd numbers are already reserved system-wide by the parent as
+            FD_OWNER_POSIXC. Each independent table retains one reservation;
+            pthreads borrowing the same table do not acquire another reference. */
+-        if (FD_GetOwner(wanted_fd) == FD_OWNER_POSIXC) {
++        if (!first_free && FD_GetOwner(wanted_fd) == FD_OWNER_POSIXC) {
+             /* Independent tables may inherit a descriptor number. Retain its
+                reservation so closing either copy cannot invalidate the other.
+                Older fd.library versions cannot represent this ownership. */
+@@ -351,6 +361,10 @@ static int __getfdslot_from(int wanted_fd, int startfd)
+                 error = FD_Retain(wanted_fd, FD_OWNER_POSIXC);
+         } else
+             error = FD_Reserve(wanted_fd, FD_OWNER_POSIXC, NULL);
++        /* Independent tables can choose the same free global number. Only
++           the owner of the reservation may publish it in its own table. */
++        if (first_free && error == EBUSY)
++            goto retry;
+         if (error) {
+             FD_UNLOCK(PosixCBase);
+             if (retired) {
+diff --git a/compiler/crt/posixc/__fdesc.h b/compiler/crt/posixc/__fdesc.h
+index 77ab5015a..7467642d7 100644
+--- a/compiler/crt/posixc/__fdesc.h
++++ b/compiler/crt/posixc/__fdesc.h
+@@ -108,7 +108,7 @@ int __getfdslot(int wanted_fd);
+ #define __FD_FIRSTFREE (-2)
+ /* The same for the lowest free fd that is not below startfd */
+ int __getfreefdslot(int startfd);
+-int __dupfd_from(int oldfd, int minimum);
++int __dupfd_from(int oldfd, int minimum, int fdflags);
+ int __getfirstfd(register int startfd);
+ int __open(int wanted_fd, const char *pathname, int flags, int mode);
+ void __updatestdio(void);
+diff --git a/compiler/crt/posixc/dup.c b/compiler/crt/posixc/dup.c
+index 794ffd4cf..e500e48ec 100644
+--- a/compiler/crt/posixc/dup.c
++++ b/compiler/crt/posixc/dup.c
+@@ -55,5 +55,5 @@
+ 
+ ******************************************************************************/
+ {
+-    return __dupfd_from(oldfd, 0);
++    return __dupfd_from(oldfd, 0, 0);
+ }
+diff --git a/compiler/crt/posixc/dup2.c b/compiler/crt/posixc/dup2.c
+index 77eaa1297..d57ff8ff0 100644
+--- a/compiler/crt/posixc/dup2.c
++++ b/compiler/crt/posixc/dup2.c
+@@ -6,10 +6,11 @@
+ 
+ #include <stdlib.h>
+ #include <errno.h>
++#include <limits.h>
+ #include <libraries/fd.h>
+ #include "__fdesc.h"
+ 
+-static int duplicate_fd(int oldfd, int newfd, int first_free);
++static int duplicate_fd(int oldfd, int newfd, int first_free, int fdflags);
+ 
+ /*****************************************************************************
+ 
+@@ -69,26 +70,26 @@ static int duplicate_fd(int oldfd, int newfd, int first_free);
+ 
+ ******************************************************************************/
+ {
+-    return duplicate_fd(oldfd, newfd, 0);
++    return duplicate_fd(oldfd, newfd, 0, 0);
+ }
+ 
+-int __dupfd_from(int oldfd, int minimum)
++int __dupfd_from(int oldfd, int minimum, int fdflags)
+ {
+     int result;
+ 
+-    if (minimum < 0)
++    if (minimum < 0 || minimum == INT_MAX)
+     {
+         errno = EINVAL;
+         return -1;
+     }
+     do
+     {
+-        result = duplicate_fd(oldfd, minimum, 1);
++        result = duplicate_fd(oldfd, minimum, 1, fdflags);
+     } while (result < 0 && errno == EBUSY);
+     return result;
+ }
+ 
+-static int duplicate_fd(int oldfd, int newfd, int first_free)
++static int duplicate_fd(int oldfd, int newfd, int first_free, int fdflags)
+ {
+     fdesc *oldfdesc, *newfdesc;
+ 
+@@ -141,7 +142,7 @@ static int duplicate_fd(int oldfd, int newfd, int first_free)
+     }
+ 
+     /* Initialise new FD */
+-    newfdesc->fdflags = 0;
++    newfdesc->fdflags = fdflags;
+     newfdesc->fcb = oldfdesc->fcb;
+     __fcb_addref(newfdesc->fcb);
+     __unlock_fdtable();
+diff --git a/compiler/crt/posixc/fcntl.c b/compiler/crt/posixc/fcntl.c
+index 5bbbf74a9..493ce5f80 100644
+--- a/compiler/crt/posixc/fcntl.c
++++ b/compiler/crt/posixc/fcntl.c
+@@ -144,7 +144,7 @@
+                     va_start(ap, cmd);
+                     arg = va_arg(ap, int);
+                     va_end(ap);
+-                    return __dupfd_from(fd, arg);
++                    return __dupfd_from(fd, arg, 0);
+                 }
+                 default:
+                     errno = EINVAL;
+@@ -158,36 +158,16 @@
+     switch (cmd)
+     {
+         case F_DUPFD:
+-        {
+-            va_list ap;
+-            int     arg;
+-            
+-            va_start(ap, cmd);
+-            arg = va_arg(ap, int);
+-            va_end(ap);
+-            
+-            /*
+-                FIXME: FD_CLOEXEC must be off on the copy, once this flag
+-                       is supported (related to F_GETFD and F_SETFD).
+-            */
+-            
+-            return __dupfd_from(fd, arg);
+-        }
+         case F_DUPFD_CLOEXEC:
+         {
+             va_list ap;
+-            int     arg, newfd;
+-            fdesc  *newdesc;
++            int minimum;
+ 
+             va_start(ap, cmd);
+-            arg = va_arg(ap, int);
++            minimum = va_arg(ap, int);
+             va_end(ap);
+-
+-            newfd = __dupfd_from(fd, arg);
+-            if (newfd >= 0 && (newdesc = __getfdesc(newfd)) != NULL)
+-                newdesc->fdflags |= FD_CLOEXEC;
+-
+-            return newfd;
++            return __dupfd_from(fd, minimum,
++                cmd == F_DUPFD_CLOEXEC ? FD_CLOEXEC : 0);
+         }
+         case F_GETFD:
+             return desc->fdflags;
+diff --git a/developer/debug/test/crt/posixc/fcntl_duplicate.c b/developer/debug/test/crt/posixc/fcntl_duplicate.c
+new file mode 100644
+index 000000000..718fa19b6
+--- /dev/null
++++ b/developer/debug/test/crt/posixc/fcntl_duplicate.c
+@@ -0,0 +1,144 @@
++/*
++    Copyright (C) 2026, The AROS Development Team. All rights reserved.
++
++    Native descriptor duplication and close-on-exec regression.
++*/
++#define _GNU_SOURCE
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <errno.h>
++#include <sys/wait.h>
++#include <proto/dos.h>
++#include "test.h"
++
++static int endpoints[2] = {-1, -1};
++static int duplicate = -1;
++static int ordinary = -1;
++static int plain = -1;
++
++void cleanup(void)
++{
++    if (ordinary >= 0)
++        close(ordinary);
++    if (plain >= 0)
++        close(plain);
++    if (duplicate >= 0)
++        close(duplicate);
++    if (endpoints[0] >= 0)
++        close(endpoints[0]);
++    if (endpoints[1] >= 0)
++        close(endpoints[1]);
++}
++
++static int inspect(int fd, int *error)
++{
++    int result;
++
++    errno = 0;
++    result = fcntl(fd, F_GETFD);
++    *error = errno;
++    return result;
++}
++
++static int check_child(int original, int copy)
++{
++    int flags, error;
++
++    flags = inspect(original, &error);
++    printf("CHILD original=%d flags=%d errno=%d\n", original, flags, error);
++    if (flags < 0)
++        return 21;
++
++    flags = inspect(copy, &error);
++    printf("CHILD duplicate=%d flags=%d errno=%d expected_EBADF=%d\n",
++        copy, flags, error, EBADF);
++    return flags == -1 && error == EBADF ? 0 : 22;
++}
++
++int main(int argc, char **argv)
++{
++    char program[1024], original_arg[32], copy_arg[32];
++    int flags, result, error, status = -1;
++    pid_t child, waited = 0;
++    unsigned int polls;
++
++    if (argc == 4 && strcmp(argv[1], "--child") == 0)
++        return check_child(atoi(argv[2]), atoi(argv[3]));
++
++    TEST(NameFromLock(GetProgramDir(), (STRPTR)program, sizeof(program)) != 0);
++    TEST(AddPart((STRPTR)program, FilePart((CONST_STRPTR)argv[0]), sizeof(program)) != 0);
++    TEST(pipe(endpoints) == 0);
++
++    TEST(fcntl(endpoints[0], F_SETFD, FD_CLOEXEC) == 0);
++    ordinary = dup(endpoints[0]);
++    TEST(ordinary >= 0);
++    TEST(fcntl(ordinary, F_GETFD) == 0);
++    TEST(close(ordinary) == 0);
++    ordinary = -1;
++    TEST(fcntl(endpoints[0], F_SETFD, 0) == 0);
++
++    errno = 0;
++    result = fcntl(endpoints[0], F_DUPFD_CLOEXEC, -1);
++    error = errno;
++    TEST(result == -1 && error == EINVAL);
++    errno = 0;
++    result = fcntl(-1, F_DUPFD_CLOEXEC, 32);
++    error = errno;
++    TEST(result == -1 && error == EBADF);
++
++    printf("CONSTANTS F_DUPFD=%d F_DUPFD_CLOEXEC=%d F_GETFD=%d FD_CLOEXEC=%d\n",
++        F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, FD_CLOEXEC);
++    errno = 0;
++    plain = fcntl(endpoints[0], F_DUPFD, 32);
++    error = errno;
++    printf("DUPFD minimum=32 result=%d errno=%d\n", plain, error);
++    TEST(plain >= 32);
++    flags = inspect(plain, &error);
++    printf("DUPFD flags=%d errno=%d\n", flags, error);
++    TEST(flags >= 0 && !(flags & FD_CLOEXEC));
++    TEST(close(plain) == 0);
++    plain = -1;
++
++    errno = 0;
++    duplicate = fcntl(endpoints[0], F_DUPFD_CLOEXEC, 32);
++    error = errno;
++    printf("DUPFD_CLOEXEC minimum=32 result=%d errno=%d\n", duplicate, error);
++    TEST(duplicate >= 32);
++    flags = inspect(duplicate, &error);
++    printf("DUPFD_CLOEXEC flags=%d errno=%d\n", flags, error);
++    TEST(flags >= 0 && (flags & FD_CLOEXEC));
++    flags = inspect(endpoints[0], &error);
++    printf("ORIGINAL fd=%d flags=%d errno=%d\n", endpoints[0], flags, error);
++    TEST(flags >= 0);
++
++    snprintf(original_arg, sizeof(original_arg), "%d", endpoints[0]);
++    snprintf(copy_arg, sizeof(copy_arg), "%d", duplicate);
++    fflush(stdout);
++    child = vfork();
++    if (child == 0)
++    {
++        execl(program, program, "--child", original_arg, copy_arg, (char *)NULL);
++        _exit(111);
++    }
++    TEST(child > 0);
++
++    for (polls = 0; polls < 250; ++polls)
++    {
++        errno = 0;
++        waited = waitpid(child, &status, WNOHANG);
++        error = errno;
++        if (waited != 0 && !(waited < 0 && error == EINTR))
++            break;
++        Delay(1);
++    }
++    printf("COLLECT expected=%ld got=%ld status=%d errno=%d polls=%u\n",
++        (long)child, (long)waited, status, error, polls);
++    TEST(waited == child);
++    TEST(status == 0);
++    cleanup();
++    printf("FCNTL_DUPLICATE_RESULT=0\n");
++    return OK;
++}
+diff --git a/developer/debug/test/crt/posixc/mmakefile.src b/developer/debug/test/crt/posixc/mmakefile.src
+index c97cecfbd..e56ada6a2 100644
+--- a/developer/debug/test/crt/posixc/mmakefile.src
++++ b/developer/debug/test/crt/posixc/mmakefile.src
+@@ -15,6 +15,7 @@ POSIXCTESTFILES := \
+         fchdir \
+         fchmod \
+         fcntl \
++        fcntl_duplicate \
+         fd_reservation \
+         vfork_fd \
+         flock \
+-- 
+2.54.0 (Apple Git-157)
+
