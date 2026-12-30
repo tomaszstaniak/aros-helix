@@ -5,11 +5,11 @@
   "status": "upstream",
   "checked_upstream": "ff72af933af92968fb52075f8ca6c244b07b62a3",
   "checked_date": "2026-11-07",
-  "last_review_date": "2026-11-07",
+  "last_review_date": "2026-12-30",
   "v1_applicability": "Retain independent descriptor-table reservations and release retired descriptors outside table locks.",
   "validation": "Actual compiler-posixc target builds with GCC10.5 official20261105 ABIv1 SDK, strict implicit declarations. vfork_fd, vfork_fd_thread, close_pipe_progress real targets compile/link on x86_64 ABIv1 and ABIv11; native ABIv1 cold-loaded0.42 candidate passes all three, exit0. Current upstream FD_Retain ownership documentation retained. No patched v11 runtime tested.",
   "submission_url": "https://github.com/aros-development-team/AROS/pull/2014",
   "submission_revision": "e5f3b5757419f398d6560fd87c303363b39204ef",
   "previous_submission_revision": "635fce48346918957bb5cd060d5603f8a01ebfef",
-  "next_action": "Draft retained for review of shared descriptor lifetime and broader concurrent IO/close contract; dependent PRs2015/2025 remain separate."
+  "next_action": "Closed 2026-12-30, replaced by AROS PR #2991 (AROS/patches/aros-posixc-fd-teardown). Do not apply to posixc 0.58 or later."
 }

@@ -5,11 +5,11 @@
   "status": "upstream",
   "checked_upstream": "ff72af933af92968fb52075f8ca6c244b07b62a3",
   "checked_date": "2026-11-07",
-  "last_review_date": "2026-11-07",
+  "last_review_date": "2026-12-30",
   "v1_applicability": "Atomic reservation and publication for native descriptor duplication; depends on PR2014.",
   "validation": "Actual compiler-posixc ABIv1 target and fcntl_duplicate targets on x86_64 ABIv1/v11 build with GCC10.5 strict implicit declarations; v1 official20261105 SDK. Cold-loaded ABIv1 candidate passes fcntl_duplicate twice, exit0. Supplemental existing host helper diagnostic passes. Include-only final test change rebuilt both ABIs; installed/native test hash is byte-identical to final rebuilt executable. No patched v11 runtime tested.",
   "submission_url": "https://github.com/aros-development-team/AROS/pull/2025",
   "submission_revision": "4fee88256718f9bf0ad213d7b0f4318b28b6deda",
   "previous_submission_revision": "5a7da7ea8f1b39e37f468420776d8bdf68e21d7f",
-  "next_action": "Draft retained; depends on PR2014. Review atomic publication and failure rollback evidence; no automatic merge."
+  "next_action": "Closed 2026-12-30, replaced by AROS PR #2995 (AROS/patches/aros-posixc-dupfd-cloexec). Do not apply to posixc 0.58 or later."
 }
