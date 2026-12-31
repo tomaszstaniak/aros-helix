@@ -5,8 +5,11 @@
   "status": "upstream",
   "submission_url": "https://github.com/aros-development-team/AROS/pull/2009",
   "submission_revision": "457b4313452d3e73c67c45f8a2ea102cf644ccb5",
-  "checked_date": "2026-11-03",
+  "checked_date": "2026-12-31",
   "v1_applicability": "Documents existing FD_Retain shared owner-data lifetime; no executable changes.",
   "validation": "Actual workbench-libs-fd target compiled and linked with x86_64 ABIv1 GCC 10.5.0 and -Werror=implicit-function-declaration. ABIv11 GCC 10.5.0 located and verified, but its existing fd mmakefile disables the module target; no ABIv11 build or runtime claimed. No new runtime tests for this comment-only change.",
-  "next_action": "Maintainer review of the documented contract."
+  "next_action": "None. PR #2009 was merged on 2026-11-03 with this patch as its head; the merge is in the checked master. Kept as history.",
+  "checked_upstream": "d85e010f8f1da2985ea631fd8910d430ec450651",
+  "accepted_commit": "c4ff5088613091d6c7d9ae210109fd85f30e5281",
+  "local_base_inclusion": false
 }

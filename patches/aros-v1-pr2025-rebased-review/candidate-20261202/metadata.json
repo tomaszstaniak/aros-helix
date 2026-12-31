@@ -2,7 +2,7 @@
   "base": "f19b85d5d48a3c99000227d211daf855cae384cc",
   "candidate_revision": "86cb30694faaad1ca40a65f747ba1c0b616223e1",
   "candidate_tree": "6ef1093eb09a7e9a8bed7a2a93635529766111cd",
-  "status": "candidate",
+  "status": "superseded",
   "checked_upstream": "9a0c82c1e19df04b8f4e79dff0e447de70599b07",
   "checked_date": "2026-12-02",
   "submission_url": "https://github.com/aros-development-team/AROS/pull/2025",
@@ -18,5 +18,9 @@
     "close_pipe_progress",
     "fcntl_duplicate"
   ],
-  "publication": "Normal git push --dry-run refused by the public pre-push hook on four commits already present in upstream history. Public draft head unchanged."
+  "publication": "The first push was refused by a local hook. The candidate revision was the head of PR #2025 when it was closed.",
+  "id": "aros-pr2025-rebased-candidate-20261202",
+  "upstream": "https://github.com/aros-development-team/AROS",
+  "v1_applicability": "Only posixc before 0.58; needs the PR #2014 candidate below it.",
+  "next_action": "None for this patch. This revision became the head of PR #2025, which was closed unmerged on 2026-12-30. PR #2995 replaces it and is open."
 }

@@ -2,7 +2,7 @@
   "base": "9a0c82c1e19df04b8f4e79dff0e447de70599b07",
   "candidate_revision": "f19b85d5d48a3c99000227d211daf855cae384cc",
   "candidate_tree": "22c524bfd0eac2ed89f1238a84bcb0ee5d6a48b6",
-  "status": "candidate",
+  "status": "superseded",
   "checked_upstream": "9a0c82c1e19df04b8f4e79dff0e447de70599b07",
   "checked_date": "2026-12-02",
   "submission_url": "https://github.com/aros-development-team/AROS/pull/2014",
@@ -15,5 +15,9 @@
     "vfork_fd_thread",
     "close_pipe_progress"
   ],
-  "publication": "Normal git push --dry-run refused by the public pre-push hook on four commits already present in upstream history. Public draft head unchanged."
+  "publication": "The first push was refused by a local hook. The candidate revision was the head of PR #2014 when it was closed.",
+  "id": "aros-pr2014-rebased-candidate-20261202",
+  "upstream": "https://github.com/aros-development-team/AROS",
+  "v1_applicability": "Only posixc before 0.58. Later versions have the fix of PR #2991.",
+  "next_action": "None. This revision became the head of PR #2014, which was closed unmerged on 2026-12-30. PR #2991, merged on 2026-12-31, replaces it."
 }
