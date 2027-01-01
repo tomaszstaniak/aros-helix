@@ -1,5 +1,5 @@
-Helix 25.07.1 for AROS, port iteration @ITERATION@
-========================================
+Helix 25.07.1 for AROS, revision @REVISION@
+===================================
 
 Helix is a modal text editor (https://helix-editor.com). This is a native
 AROS build of the Helix 25.07.1 release for
@@ -12,35 +12,48 @@ This build can start a language server. It includes one, wat_server
 hover, symbols and formatting for .wat files.
 [[/lsp]]
 [[nolsp]]
-This build is the editor without language servers: on this system a
-language server cannot yet be run reliably, so none is started or
+This build is the editor without language servers: none is started or
 included.
 [[/nolsp]]
 
 Requirements
 ------------
-- Limpet @LIMPET_VERSION@ or later (apkg install limpet, or @LIMPET@ from
+@NIGHTLY@- Limpet @LIMPET_VERSION@ or later (apkg install limpet, or
+  @LIMPET@ from
   https://github.com/tomaszstaniak/limpet/releases). Start Helix in a
   Limpet window: the AROS console (CON:) does not understand the terminal
   sequences Helix uses.
-- About 65 MB of disk space.
+- About @DISK@ MB of disk space.
 
 Installing
 ----------
-Unpack the archive anywhere, for example to SYS: (or Work:, if your system
-has it), which gives the drawer SYS:Helix. Keep its files together:
+With apkg, which also installs Limpet when it is missing (--yes confirms
+that):
+
+    apkg install helix --yes
+
+Helix is then in SYS:Packages/helix. Without apkg, unpack the archive
+anywhere, for example to SYS:, which gives the drawer SYS:Helix. Keep its
+files together:
 
     UnZip @ARCHIVE@ -d SYS:
+[[nolsp]]
 
-To call Helix as hx from any Shell, add to S:User-Startup (with your
-drawer):
+Mainline AROS does not come with UnZip: without it, unpack the archive on
+another computer and copy the Helix drawer to the AROS disk or card.
+[[/nolsp]]
 
+To call Helix as hx from any Shell, add its drawer to S:User-Startup, one
+of:
+
+    Path SYS:Packages/helix ADD
     Path SYS:Helix ADD
 
 Start Helix with hx. hx is a small program that runs the editor
 (hx-editor) with the 16 MB stack it needs; you do not set a stack
 yourself, and hx-editor is not started directly.[[lsp]] No settings need to be
 changed: Helix finds wat_server in its own drawer.[[/lsp]]
+
 
 Using
 -----
@@ -111,7 +124,7 @@ Limitations
   configured by its path that is missing is reported.
 [[/lsp]]
 [[nolsp]]
-- No language servers, formatter programs, :sh, :pipe or debug adapters:
+- No language servers, formatter programs, :sh, :pipe, %sh{} or debug adapters:
   Helix reports that the program was not started.
 [[/nolsp]]
 [[pi]]
@@ -122,6 +135,9 @@ Limitations
 [[/pi]]
 - Syntax highlighting for Rust and WebAssembly text only. Large Rust files
   open without highlighting.
+- Two names for one place, such as RAM: and RAM Disk:, or an assign and the
+  drawer it stands for, are two files to Helix. Open a file under one name
+  only, so that one window does not overwrite the changes of another.
 - No system clipboard (yank and paste work inside Helix). Screen updates
   are slower than on other systems.
 [[v11]]
@@ -140,3 +156,5 @@ under the MIT licence (wat_server-LICENSE.txt); wat_server-THIRD-PARTY.txt
 lists its components.[[/lsp]] Sources and build instructions:
 https://github.com/tomaszstaniak/aros-helix[[lsp]] and
 https://github.com/g-plane/wasm-language-tools (wat_server 0.11.0)[[/lsp]].
+
+AROS port by Tomasz Staniak (coffeecat): https://github.com/tomaszstaniak/aros-helix

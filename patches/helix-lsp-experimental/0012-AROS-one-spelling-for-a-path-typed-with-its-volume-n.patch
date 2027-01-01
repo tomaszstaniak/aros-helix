@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 10:57:54 +0100
+Subject: [PATCH 12/13] AROS: one spelling for a path typed with its volume
+ name
+
+Problem: with the Unix path profile of rust-aros the C library gives the
+current directory as /Work/project, while a user types Work:project/a.rs.
+Helix compared the two as text, so one file could be open in two documents
+and a path below the current directory was not shown as relative.
+Change: helix_stdx::path::canonicalize turns a leading volume or assign
+name into the Unix form before it normalizes the path.
+Repository: helix-editor/helix
+Base: a05c151bb6e8e9c65ec390b0ae2afe7a5efd619b (tag 25.07.1)
+Author: tomaszstaniak
+Date: 2027-01-01
+Platform scope: target_os = "aros" with aros_paths = "unix" (ABIv1 x86_64
+and Raspberry Pi); ABIv11 and other targets unchanged.
+Upstream status: local-only (not submitted).
+Verification: host test aros_names_have_one_unix_spelling.
+---
+ helix-stdx/Cargo.toml  |  4 ++--
+ helix-stdx/src/path.rs | 41 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/helix-stdx/Cargo.toml b/helix-stdx/Cargo.toml
+index 1a9e19e46828a77242bd4fb28a47cae2edb0090e..a3beff6bdeaf86690f2eaabf3338eb42742a5822 100644
+--- a/helix-stdx/Cargo.toml
++++ b/helix-stdx/Cargo.toml
+@@ -41,5 +41,5 @@ tempfile.workspace = true
+ tokio = { version = "1", features = ["rt", "io-util", "fs", "time", "macros"] }
+ 
+ [lints.rust]
+-# Set by the experimental AROS LSP build (scripts/hx.py build --lsp-experimental).
+-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(aros_lsp_cooperative)"] }
++# Set by the AROS build (scripts/hx.py): --lsp-experimental and the rust-aros path profile.
++unexpected_cfgs = { level = "warn", check-cfg = ["cfg(aros_lsp_cooperative)", "cfg(aros_paths, values(\"unix\", \"dos\"))"] }
+diff --git a/helix-stdx/src/path.rs b/helix-stdx/src/path.rs
+index 1cc4254a4aec3cc85d3c88a31973030498f089a5..9290f56b755c21eb8e258e33b47625718593b927 100644
+--- a/helix-stdx/src/path.rs
++++ b/helix-stdx/src/path.rs
+@@ -142,12 +142,37 @@ pub fn is_absolute(path: &Path) -> bool {
+     path.is_absolute()
+ }
+ 
++/// The Unix spelling of an AROS path: `Work:src/a.rs` is `/Work/src/a.rs`.
++///
++/// Built with the Unix path profile, the C library gives names such as the current
++/// directory in this form and accepts both. One spelling keeps a file typed with its
++/// volume name and the same file found from the current directory in one document.
++/// `:name` (the root of the current volume) has no Unix form and stays as it is.
++#[cfg(any(all(target_os = "aros", aros_paths = "unix"), all(test, unix)))]
++fn unix_spelling(path: &Path) -> Option<PathBuf> {
++    use std::os::unix::ffi::{OsStrExt, OsStringExt};
++    let bytes = path.as_os_str().as_bytes();
++    let colon = bytes.iter().position(|b| matches!(b, b':' | b'/'))?;
++    if bytes[colon] != b':' || colon == 0 {
++        return None;
++    }
++    let mut unix = vec![b'/'];
++    unix.extend_from_slice(&bytes[..colon]);
++    if colon + 1 < bytes.len() {
++        unix.push(b'/');
++        unix.extend_from_slice(&bytes[colon + 1..]);
++    }
++    Some(std::ffi::OsString::from_vec(unix).into())
++}
++
+ /// Returns the canonical, absolute form of a path with all intermediate components normalized.
+ ///
+ /// This function is used instead of [`std::fs::canonicalize`] because we don't want to verify
+ /// here if the path exists, just normalize it's components.
+ pub fn canonicalize(path: impl AsRef<Path>) -> PathBuf {
+     let path = expand_tilde(path.as_ref());
++    #[cfg(all(target_os = "aros", aros_paths = "unix"))]
++    let path = unix_spelling(&path).map_or(path, Cow::Owned);
+     let path = if !is_absolute(&path) {
+         Cow::Owned(current_working_dir().join(path))
+     } else {
+@@ -346,6 +371,22 @@ fn expand_tilde() {
+         }
+     }
+ 
++    #[cfg(unix)]
++    #[test]
++    fn aros_names_have_one_unix_spelling() {
++        let unix = |name| path::unix_spelling(Path::new(name));
++        for (name, expected) in [
++            ("Work:", "/Work"),
++            ("Work:notes.txt", "/Work/notes.txt"),
++            ("RAM Disk:hx/a.rs", "/RAM Disk/hx/a.rs"),
++        ] {
++            assert_eq!(unix(name).as_deref(), Some(Path::new(expected)));
++        }
++        for name in ["", "notes.txt", "/Work/a:b", "src/a:b", ":notes.txt"] {
++            assert_eq!(unix(name), None);
++        }
++    }
++
+     macro_rules! assert_match {
+         ($regex: expr, $haystack: expr) => {
+             let haystack = Input::new(RopeSlice::from($haystack));

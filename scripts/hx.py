@@ -16,6 +16,7 @@ registry. Existing work copies are never reset or recreated.
 import shlex
 import argparse
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -33,10 +34,14 @@ PATCHES = REPO / "patches"
 CRATES = PATCHES / "crates"
 PTHREAD_DIR = PATCHES / "aros-pthread"
 WORK = REPO / "work"
+# Every C part: a call without a declaration, or an int used as a pointer, stops the build.
+C_ERRORS = ("-Werror=implicit-function-declaration", "-Werror=int-conversion")
 # The SDK's libpthread.a objects are reproduced exactly by these flags (checked below).
 PTHREAD_CFLAGS = ["-O2", "-mcmodel=large", "-fno-omit-frame-pointer"]
 # The members patches/aros-pthread changes; only these are linked from the private build.
 PTHREAD_PATCHED = ("pthread", "pthread_create")
+# The series that make work/helix, in order; the second name is historical (see its README).
+HELIX_SERIES = (PATCHES / "helix", PATCHES / "helix-lsp-experimental")
 AUTHOR = ["-c", "user.name=tomaszstaniak", "-c", "user.email=68373859+tomaszstaniak@users.noreply.github.com"]
 
 # Grammars linked into hx, since AROS cannot load shared libraries: name ->
@@ -50,6 +55,8 @@ GRAMMARS = {"rust": ("tree-sitter-rust", ""), "wat": ("tree-sitter-wasm", "wat")
 #   pthread     "patched": link patches/aros-pthread objects ahead of the SDK's
 #               libpthread.a (old ABIv11 SDK); "sdk": the SDK's library as is
 #   wctype_shim the SDK lacks iswalnum and friends (ABIv11); mainline has them inline
+#   paths       rust-aros path profile std is built for (docs/profiles.md there); None for
+#               ABIv11, whose released build predates the profiles
 #   panic       default panic strategy
 #   unwind_fix  rebuild libgcc's unwind-dw2.o without the guard that AROS's GCC 10.5
 #               patch had before AROS 52bab89955 (2026-09-13), when the toolchain's
@@ -58,10 +65,10 @@ TARGETS = {
     "aros-x86_64-abiv11-pc": {"abi_byte": 11, "spec": "x86_64-aros.json.in", "pthread": "patched",
                               "wctype_shim": True, "panic": "unwind", "unwind_fix": False},
     "aros-x86_64-abiv1-pc": {"abi_byte": 1, "spec": "profiles/x86_64-v1-pc.json", "pthread": "sdk",
-                             "wctype_shim": False, "panic": "unwind", "unwind_fix": True},
+                             "wctype_shim": False, "paths": "unix", "panic": "unwind", "unwind_fix": True},
     # Native Raspberry Pi (mainline). The Clang toolchain has no unwinder library: a panic aborts.
     "aros-aarch64-abiv1-raspi": {"abi_byte": 1, "spec": "profiles/aarch64-v1-raspi-unix.json", "pthread": "sdk",
-                                 "wctype_shim": False, "panic": "abort", "unwind_fix": False, "arch": "aarch64"},
+                                 "wctype_shim": False, "paths": "unix", "panic": "abort", "unwind_fix": False, "arch": "aarch64"},
 }
 
 
@@ -81,11 +88,12 @@ SETTINGS = {
     "rust_aros": ("HX_RUST_AROS", None, "rust-aros Git checkout (target template, libc-aros, libc-dual.py)"),
     "rust_aros_commit": ("HX_RUST_AROS_COMMIT", None, "rust-aros commit to build from"),
     "toolchain": ("HX_TOOLCHAIN", None, "rustup name of the private AROS std toolchain"),
-    "rustc_version": ("HX_RUSTC_VERSION", "rustc 1.100.0-nightly (0dfb098f3 2026-08-31)",
+    "rustc_version": ("HX_RUSTC_VERSION", "rustc 1.101.0-nightly (c980177d8 2026-11-06)",
                       "exact `rustc --version` the toolchain must report"),
     "cargo_home": ("HX_CARGO_HOME", str(Path.home() / ".cargo"), "CARGO_HOME holding the registry cache"),
     "gcc_build": ("HX_GCC_BUILD", None, "host build directory of the AROS GCC that made aros_gcc "
                   "(<AROS build>/bin/<host>); read-only, for the unwinder fix (ABIv1)"),
+    "apkg_pack": ("HX_APKG_PACK", None, "arospkg's apkg-pack (tools/apkg-pack or the .pyz), for package --revision"),
     "build_root": ("HX_BUILD_ROOT", None, "build outputs (relative: to the repository); default build/<target>"),
 }
 # local.json may hold {"targets": {"<target>": {<settings>}}}: those values
@@ -198,7 +206,8 @@ def cmd_materialize(args):
         raise Failure(f"{dest} exists; it is never recreated here (export or move it first)")
     run(["git", "clone", "--quiet", "--no-checkout", upstream, dest])
     git(dest, "checkout", "--quiet", "-b", "aros", commit)
-    apply_patches(dest, series(PATCHES / "helix"))
+    for directory in HELIX_SERIES:
+        apply_patches(dest, series(directory))
     for spec in crate_specs():
         ident = f"{spec['name']}-{spec['version']}"
         target = WORK / "crates" / ident
@@ -214,15 +223,15 @@ def cmd_materialize(args):
     print(f"materialized {dest} and {len(crate_specs())} crates")
 
 
-def export_repo(repo, base, out_dir):
-    """Writes the commits after `base` as numbered patches and the series."""
+def export_repo(repo, base, out_dir, tip="HEAD"):
+    """Writes the commits after `base` up to `tip` as numbered patches and the series."""
     status = git(repo, "status", "--porcelain").stdout.decode().strip()
     if status:
         raise Failure(f"{repo} has uncommitted changes:\n{status}")
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         git(repo, "format-patch", "--quiet", "--no-signature", "--zero-commit", "--full-index",
-            "-o", tmp, f"{base}..HEAD")
+            "-o", tmp, f"{base}..{tip}")
         names = sorted(p.name for p in Path(tmp).glob("*.patch"))
         for old in out_dir.glob("*.patch"):
             if old.name not in names:
@@ -234,9 +243,16 @@ def export_repo(repo, base, out_dir):
 
 
 def cmd_export(args):
+    # work/helix holds both series in a row; each patch goes back to its own directory.
     _, commit = upstream_pin()
-    names = export_repo(WORK / "helix", commit, PATCHES / "helix")
-    print(f"helix: {len(names)} patches")
+    first = len(series(HELIX_SERIES[0]))
+    commits = git(WORK / "helix", "rev-list", "--reverse", f"{commit}..HEAD").stdout.decode().split()
+    if len(commits) < first:
+        raise Failure(f"work/helix has {len(commits)} commits, fewer than {HELIX_SERIES[0]}/series")
+    for directory, start, end in ((HELIX_SERIES[0], commit, commits[first - 1]),
+                                  (HELIX_SERIES[1], commits[first - 1], "HEAD")):
+        names = export_repo(WORK / "helix", start, directory, end)
+        print(f"{directory.name}: {len(names)} patches")
     for spec in crate_specs():
         ident = f"{spec['name']}-{spec['version']}"
         repo = WORK / "crates" / ident
@@ -254,7 +270,8 @@ def cmd_verify(args):
         rebuilt = tmp / "helix"
         run(["git", "clone", "--quiet", "--no-checkout", REPO / "upstream" / "helix", rebuilt])
         git(rebuilt, "checkout", "--quiet", "-b", "verify", commit)
-        apply_patches(rebuilt, series(PATCHES / "helix"))
+        for directory in HELIX_SERIES:
+            apply_patches(rebuilt, series(directory))
         pairs = [(rebuilt, WORK / "helix")]
         for spec in crate_specs():
             ident = f"{spec['name']}-{spec['version']}"
@@ -439,7 +456,7 @@ def build_grammars(cfg, root):
         shutil.rmtree(out)
     out.mkdir(parents=True)
     shim = REPO / "src/grammars"
-    flags = [f"--sysroot={cfg['aros_sdk']}", "-O2", "-fno-PIC", "-std=c11", "-w"]
+    flags = [f"--sysroot={cfg['aros_sdk']}", "-O2", "-fno-PIC", "-std=c11", *C_ERRORS]
     shimmed = TARGETS[cfg["target"]]["wctype_shim"]
     objects, include = [], []
     if shimmed:
@@ -471,9 +488,18 @@ def build_launcher(cfg, root):
     out.mkdir(parents=True, exist_ok=True)
     binary = out / "hx"
     run([cfg["aros_gcc"], f"--sysroot={cfg['aros_sdk']}", "-O2", "-Wall", "-Wextra", "-Werror",
-         "-Werror=implicit-function-declaration", f"-ffile-prefix-map={REPO}=/aros-helix",
+         *C_ERRORS, f"-ffile-prefix-map={REPO}=/aros-helix",
          "-o", binary, REPO / "src/launcher/hx.c"])
     return binary
+
+
+def cargo_flags(rtree):
+    """rust-aros's tools/cargo_flags.py at the pinned commit: path profiles and the link check."""
+    spec = importlib.util.spec_from_file_location("rust_aros_cargo_flags", rtree / "tools/cargo_flags.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def target_spec(cfg, rtree):
@@ -485,9 +511,9 @@ def target_spec(cfg, rtree):
     # rust-aros profiles carry no machine paths: add the linker and SDK. libpthread
     # comes last, after libc-aros's objects that call it.
     spec = json.loads((rtree / info["spec"]).read_text())
-    spec["linker"] = cfg.get("cc", cfg["aros_gcc"])
-    spec["pre-link-args"] = {"gnu-cc": [f"--sysroot={cfg['aros_sdk']}"]}
-    spec["late-link-args"] = {"gnu-cc": ["-lpthread"]}
+    rules = cargo_flags(rtree)
+    spec = rules.target_spec(spec, rules.PROFILES[info["paths"]], cfg.get("cc", cfg["aros_gcc"]),
+                             [f"--sysroot={cfg['aros_sdk']}"], ["-lpthread"])
     return json.dumps(spec, indent=2, sort_keys=True) + "\n"
 
 
@@ -627,7 +653,8 @@ def cmd_build(args):
     rtree = root / f"rust-aros-{rcommit[:12]}"
     if not rtree.exists():
         archive = run(["git", "-C", rust_aros, "archive", "--format=tar", rcommit,
-                       "std-groundwork/libc-aros", "tools/libc-dual.py", info["spec"]]).stdout
+                       "std-groundwork/libc-aros", "tools/libc-dual.py", info["spec"],
+                       *(["tools/cargo_flags.py"] if info.get("paths") else [])]).stdout
         with tempfile.TemporaryDirectory(prefix="rust-aros-", dir=root) as tmp:
             with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
                 tar.extractall(tmp, filter="data")
@@ -670,6 +697,9 @@ def cmd_build(args):
              # meanwhile (UnLoadSeg -> UnregisterModule) reads the missing array and
              # fails. Fewer sections make that window and every module walk shorter.
              "-Zfunction-sections=no"]
+    rules = cargo_flags(rtree) if info.get("paths") else None
+    if rules:
+        flags += rules.PROFILES[info["paths"]].rustflags
     # The AROS GCC driver searches the SDK's lib/ before any -L, so a patched
     # libpthread.a cannot win the -lpthread lookup. The two patched objects go first
     # on the link line instead: they define every symbol of the SDK's pthread.o and
@@ -711,12 +741,14 @@ def cmd_build(args):
                **{"CFLAGS_" + tname.replace("-", "_"):
                   f"--sysroot={cfg['aros_sdk']} -fno-PIC -ffile-prefix-map={root}=/build "
                   f"-ffile-prefix-map={cfg['cargo_home']}=/cargo"
-                  # tree-sitter asks for POSIX 2001 only; the SDK declares fdopen under
-                  # _GNU_SOURCE or _XOPEN_SOURCE, and Clang refuses the implicit declaration.
-                  + (" -D_GNU_SOURCE" if info.get("arch") == "aarch64" else "")})
+                  # tree-sitter asks for POSIX 2001 only; the SDKs declare fdopen under
+                  # _GNU_SOURCE or _XOPEN_SOURCE. Undeclared, its FILE * would come back as
+                  # an int, cut to 32 bits.
+                  + " -D_GNU_SOURCE " + " ".join(C_ERRORS)})
     cargo = ["cargo", "+" + cfg["toolchain"]]
-    # The lock pins upstream libc 0.2.174; the AROS libc is 0.2.189.
-    run(cargo + ["update", "--offline", "-p", "libc@0.2.174", "--precise", "0.2.189"] + patch,
+    # The lock pins upstream libc 0.2.174; the AROS libc is newer.
+    libc_version = re.search(r'^version = "([^"]+)"', (libc / "Cargo.toml").read_text(), re.M).group(1)
+    run(cargo + ["update", "--offline", "-p", "libc@0.2.174", "--precise", libc_version] + patch,
         cwd=src, env=env, capture=False, check=False)
     if args.probe:
         # experiments/<probe>: the same profile and patched crates, its own lock.
@@ -745,6 +777,12 @@ def cmd_build(args):
     abi_byte = binary.read_bytes()[8]
     if abi_byte != info["abi_byte"]:
         raise Failure(f"{binary} has ELF ABI version {abi_byte}, {args.target} needs {info['abi_byte']}")
+    if rules:
+        # Before the symbols are stripped: std and the start-up code follow one path profile.
+        try:
+            rules.require_link(rules.PROFILES[info["paths"]], cfg["aros_gcc"].replace("-gcc", "-nm"), binary)
+        except rules.Refused as error:
+            raise Failure(str(error)) from error
     # Licences of everything compiled into hx, for the archive.
     tree = run(cargo + ["tree", "--offline", "-p", "helix-term", "--no-default-features", "-e", "normal",
                         "--prefix", "none", "--format", "{p}: {l}", "--target", target_json,
@@ -760,7 +798,7 @@ def cmd_build(args):
     sdk = Path(cfg["aros_sdk"])
     record = {"target": args.target, "helix_work_head": head, "rust_aros_commit": rcommit,
               "toolchain": cfg["toolchain"], "rustc": rustc, "rust_src": tree_hash(Path(sysroot) / "lib/rustlib/src/rust/library"),
-              "panic": panic, "function_sections": "no", "gcc": run([cfg["aros_gcc"], "--version"]).stdout.decode().splitlines()[0],
+              "paths": info.get("paths"), "panic": panic, "function_sections": "no", "gcc": run([cfg["aros_gcc"], "--version"]).stdout.decode().splitlines()[0],
               "sdk_libraries": {n: sha256_file(sdk / "lib" / n) for n in ("libpthread.a", "libposixc.a", "libstdc.a")
                                 if (sdk / "lib" / n).exists()},
               "crates": {n: tree_hash(p) for n, p in crates.items()}, "libc": tree_hash(libc),
@@ -776,14 +814,20 @@ def cmd_build(args):
 
 PACKAGE_VERSION = "25.07.1-preview2"
 
-# Words the ReadMe template fills in per target.
+# Words the ReadMe template fills in per target. @NIGHTLY@: struct Task and struct
+# Process changed in the mainline nightly of 2026-11-24, so a build needs an SDK and a
+# system from the same side of that date.
+NIGHTLY = "- An AROS nightly build of 2026-11-24 or later.\n"
 README_FIELDS = {
     "aros-x86_64-abiv11-pc": {"@SYSTEM@": "AROS x86_64 ABIv11 (AROS One and other ABIv11 systems); tested on AROS One 1.3",
+                              "@NIGHTLY@": "", "@DISK@": "65",
                               "@LIMPET_VERSION@": "0.9.0", "@LIMPET@": "Limpet-0.9.0-aros-x86_64-abiv11-pc.zip"},
-    "aros-x86_64-abiv1-pc": {"@SYSTEM@": "mainline AROS x86_64 (ABIv1); tested on the nightly build of 2026-11-13",
-                             "@LIMPET_VERSION@": "0.10.1", "@LIMPET@": "Limpet-0.10.1-aros-x86_64-abiv1-pc.zip"},
-    "aros-aarch64-abiv1-raspi": {"@SYSTEM@": "native AROS on the Raspberry Pi (AArch64, ABIv1); tested on the nightly build\nof 2026-11-10 under QEMU",
-                                 "@LIMPET_VERSION@": "0.10.1", "@LIMPET@": "Limpet-0.10.1-aros-aarch64-abiv1-raspi.zip"},
+    "aros-x86_64-abiv1-pc": {"@SYSTEM@": "mainline AROS x86_64 (ABIv1); tested on the nightly build of 2026-12-26",
+                             "@NIGHTLY@": NIGHTLY, "@DISK@": "45",
+                             "@LIMPET_VERSION@": "0.16.3", "@LIMPET@": "Limpet-0.16.3-aros-x86_64-abiv1-pc.zip"},
+    "aros-aarch64-abiv1-raspi": {"@SYSTEM@": "native AROS on the Raspberry Pi (AArch64, ABIv1); tested on the nightly build\nof 2026-12-28 under QEMU",
+                                 "@NIGHTLY@": NIGHTLY, "@DISK@": "45",
+                                 "@LIMPET_VERSION@": "0.16.3", "@LIMPET@": "Limpet-0.16.3-aros-aarch64-abiv1-raspi.zip"},
 }
 
 
@@ -824,12 +868,12 @@ def cmd_package(args):
                       "--lsp-experimental must match it")
     if lsp and not args.server:
         raise Failure("--lsp-experimental needs --server (the language server build record, JSON)")
-    if (args.iteration is None) == (args.candidate is None):
-        raise Failure("give either --candidate N or --iteration N")
-    if args.iteration is not None:
+    if (args.revision is None) == (args.candidate is None):
+        raise Failure("give either --candidate N or --revision N")
+    if args.revision is not None:
         if args.unstripped:
-            raise Failure("--iteration packs the stripped build")
-        package_iteration(args, cfg, root, record, binary)
+            raise Failure("--revision packs the stripped build")
+        package_revision(args, cfg, root, record, binary)
         return
     dist = REPO / "dist" / "unreleased"
     variant = "-unstripped" if args.unstripped else ""
@@ -877,23 +921,54 @@ def cmd_package(args):
     print(archive)
 
 
-# Archive suffix per target in the port's iteration names (Helix-25.07.1-aros1-abiv11.zip).
-ITERATION_ABI = {"aros-x86_64-abiv11-pc": "abiv11", "aros-x86_64-abiv1-pc": "abiv1", "aros-aarch64-abiv1-raspi": "raspi"}
+# The catalogue entry: what differs per target. Libraries: those the program opens.
+CATALOGUE = {
+    "aros-x86_64-abiv1-pc": {"arch": "x86_64", "abi": "v1", "notes": []},
+    "aros-aarch64-abiv1-raspi": {"arch": "aarch64", "abi": "v1",
+                                 "notes": ["Native Raspberry Pi build (mainline ABIv1); not for PomAROS. "
+                                           "Tested under QEMU (raspi3b), not on a real Raspberry Pi."]},
+}
+EPOCH = 315532800
 
 
-def package_iteration(args, cfg, root, record, binary):
-    """Packs port iteration N straight into dist/: Helix-25.07.1-aros<N>-<abi>.zip, its
-    contents list, and a line in dist/SHA256SUMS. Being in dist/ is not a publication.
+def catalogue_manifest(target, revision):
+    """The apkg package description, without what `apkg-pack submit` measures."""
+    info = CATALOGUE[target]
+    limpet = README_FIELDS[target]["@LIMPET_VERSION@"]
+    notes = ["Start Helix from a Limpet window: SYS:Packages/helix/hx FILE. The standard Shell window cannot display it.",
+             "To type only hx FILE there, add to S:User-Startup: Path SYS:Packages/helix ADD",
+             "Needs an AROS nightly of 2026-11-24 or later.", *info["notes"]]
+    lines = ['id              = "helix"', 'version         = "25.07.1"', f"revision        = {revision}",
+             'summary         = "Modal text editor with multiple selections, for the Limpet terminal"',
+             'category        = "utility/text"', 'license         = "MPL-2.0"', 'kind            = "app"',
+             f'arch            = "{info["arch"]}"', f'abi             = "{info["abi"]}"', 'subdir          = "Helix"',
+             f'depends         = ["limpet >= {limpet}"]', "depends_checked = true", "", "post_install_notes = ["]
+    lines += [f"  {json.dumps(note)}," for note in notes] + ["]", ""]
+    for library in ("posixc.library", "stdc.library", "stdcio.library"):
+        lines += ["[[requires_system]]", 'type = "library"', f'id   = "{library}"', ""]
+    # No [launch]: PkgManager's Run opens a Shell program in a CON: window, where Helix
+    # cannot be used. It is started from a Limpet window.
+    return "\n".join(lines)
+
+
+def package_revision(args, cfg, root, record, binary):
+    """Packs revision N into dist/: Helix-25.07.1-r<N>-<target>.zip, an apkg package
+    written and checked by arospkg's apkg-pack, its contents list, and a line in
+    dist/SHA256SUMS. Being in dist/ is not a publication.
     The drawer `Helix` holds the launcher `hx`, the editor `hx-editor`, the language
-    server `wat_server` (Helix's default command for .wat), runtime files for the linked
-    grammars, the example, licences and the ReadMe. Nothing is replaced."""
+    server `wat_server` if the build has one (Helix's default command for .wat), runtime
+    files for the linked grammars, licences and the ReadMe. Nothing is replaced."""
+    if args.target not in CATALOGUE:
+        raise Failure(f"no catalogue description for {args.target}")
+    if not cfg.get("apkg_pack"):
+        raise Failure("set apkg_pack (HX_APKG_PACK) to arospkg's apkg-pack")
     launcher = Path(record["launcher"])
     if sha256_file(launcher) != record["launcher_sha256"]:
         raise Failure("the launcher changed since build.json was written; build again")
     # --draft: the same archive under the build root, for tests before delivery.
     dist = root / "draft" if args.draft else REPO / "dist"
     dist.mkdir(exist_ok=True)
-    name = f"Helix-25.07.1-aros{args.iteration}-{ITERATION_ABI[args.target]}"
+    name = f"Helix-25.07.1-r{args.revision}-{args.target}"
     archive, listing, sums = dist / f"{name}.zip", dist / f"{name}.contents.sha256", dist / "SHA256SUMS"
     if archive.exists() or listing.exists() or (sums.exists() and f"  {archive.name}\n" in sums.read_text()):
         raise Failure(f"{archive} exists; delivered archives are never replaced")
@@ -920,7 +995,7 @@ def package_iteration(args, cfg, root, record, binary):
         shutil.copytree(runtime / "themes", top / "runtime/themes")
         shutil.copyfile(runtime / "tutor", top / "runtime/tutor")
         readme = readme_text((extra / "ReadMe.txt").read_text(), args.target,
-                             dict(README_FIELDS[args.target], **{"@ITERATION@": str(args.iteration), "@ARCHIVE@": archive.name}),
+                             dict(README_FIELDS[args.target], **{"@REVISION@": str(args.revision), "@ARCHIVE@": archive.name}),
                              bool(server))
         (top / "ReadMe.txt").write_text(readme)
         if server:
@@ -945,7 +1020,9 @@ def package_iteration(args, cfg, root, record, binary):
         contents = sorted(p for p in top.rglob("*") if p.is_file())
         (Path(tmp) / "contents.sha256").write_text("".join(
             f"{sha256_file(p)}  {p.relative_to(tmp).as_posix()}\n" for p in contents))
-        run(["zip", "-qrX", archive, top.name], cwd=tmp)
+        (Path(tmp) / "Helix.arospkg.toml").write_text(catalogue_manifest(args.target, args.revision))
+        for command in (["build", top, "--output", archive, "--epoch", EPOCH], ["check", archive]):
+            print(run([sys.executable, cfg["apkg_pack"], *command]).stdout.decode().strip())
         shutil.copyfile(Path(tmp) / "contents.sha256", listing)
     with open(sums, "a") as out:
         out.write(f"{sha256_file(archive)}  {archive.name}\n")
@@ -1115,10 +1192,10 @@ def main():
             sp.add_argument("--candidate", type=int, required=True, help="candidate number")
         if name == "package":
             sp.add_argument("--candidate", type=int, help="candidate number (dist/unreleased)")
-            sp.add_argument("--iteration", type=int,
-                            help="port iteration N: Helix-25.07.1-aros<N>-<abi>.zip straight into dist/")
+            sp.add_argument("--revision", type=int,
+                            help="revision N: Helix-25.07.1-r<N>-<target>.zip straight into dist/")
             sp.add_argument("--draft", action="store_true",
-                            help="with --iteration: write to <build root>/draft instead of dist/ (tests)")
+                            help="with --revision: write to <build root>/draft instead of dist/ (tests)")
         if name in ("build", "package"):
             sp.add_argument("--lsp-experimental", action="store_true",
                             help="the LSP build (language servers start; formatters, :sh, :pipe and debug adapters do not)")

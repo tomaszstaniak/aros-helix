@@ -9,3 +9,5 @@
 0009-AROS-link-the-WAT-grammar.patch
 0010-AROS-writes-to-a-language-server-fail-once-it-has-en.patch
 0011-AROS-refusals-say-that-only-language-servers-are-sta.patch
+0012-AROS-one-spelling-for-a-path-typed-with-its-volume-n.patch
+0013-AROS-the-build-without-language-servers-starts-no-pr.patch

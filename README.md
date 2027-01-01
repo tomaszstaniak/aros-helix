@@ -11,9 +11,9 @@ script that turns them into an AROS executable.
 | | |
 |---|---|
 | Helix | 25.07.1 |
-| Port | aros3 (ABIv11), aros4 (mainline) |
+| Port | revision 5 (mainline AROS), aros3 (ABIv11) |
 | Targets | x86_64 ABIv11 distributions (AROS One); mainline AROS (ABIv1) on x86_64; native AROS on the Raspberry Pi |
-| Terminal | Limpet 0.9.0 or later; 0.10.1 for the mainline builds |
+| Terminal | Limpet 0.16.3 or later for the mainline builds; 0.9.0 or later for ABIv11 |
 | Syntax highlighting | Rust and WebAssembly text |
 
 ## What works
@@ -24,15 +24,20 @@ Helix's own colour theme; resizing the window; quitting back to a working
 Shell, or closing the window. Settings go to `ENVARC:helix/`, the log to
 `T:helix/`.
 
-Iteration 3 includes wat_server 0.11.0 for WebAssembly text: live diagnostics,
+The ABIv11 build (aros3) includes wat_server 0.11.0 for WebAssembly text: live diagnostics,
 hover, symbols and formatting through LSP. Start `hx`; the launcher supplies
 the required stack and finds the server next to the editor.
 
-Iteration 4 is the editor for mainline AROS on x86_64 and on the Raspberry Pi,
-without language servers: on mainline the editor stops responding when a
-server is started, so those builds start none.
+Revision 5 is the editor for mainline AROS on x86_64 and on the Raspberry Pi,
+without language servers. It needs a nightly build of 2026-11-24 or later.
 
-Download [aros3](https://github.com/tomaszstaniak/aros-helix/releases/tag/aros3) for ABIv11 systems, [aros4](https://github.com/tomaszstaniak/aros-helix/releases/tag/aros4) for mainline x86_64 and the Raspberry Pi.
+| System | Download |
+|---|---|
+| Mainline AROS (ABIv1), x86_64 | [v25.07.1-r5](https://github.com/tomaszstaniak/aros-helix/releases/tag/v25.07.1-r5), or `apkg install helix --yes` |
+| Raspberry Pi, AArch64 (ABIv1) | [v25.07.1-r5](https://github.com/tomaszstaniak/aros-helix/releases/tag/v25.07.1-r5), or `apkg install helix --yes` |
+| Mainline nightly builds before 2026-11-24 | [aros4](https://github.com/tomaszstaniak/aros-helix/releases/tag/aros4) |
+| ABIv11 distributions, x86_64 | [aros3](https://github.com/tomaszstaniak/aros-helix/releases/tag/aros3) |
+
 Separate formatters, `:sh`, `:pipe`, debug adapters and the system clipboard
 remain unavailable. A hung server can block shutdown. An unresolved memory
 corruption affecting Limpet was observed on AROS One; this release does not

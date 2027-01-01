@@ -26,6 +26,8 @@ To build: materialize as usual, then in `work/helix` create a branch from
 | 0009 | iteration 3 | the WAT grammar is linked (tree-sitter-wasm, directory wat) |
 | 0010 | iteration 3 | stdin writes fail with BrokenPipe after the child's stdout ended: on AROS One a write to a pipe without a reader waits for ever, and hx hung at quit after a crashed server and an edit; host tests |
 | 0011 | iteration 3 | refusals of :sh, :pipe, formatters and debug adapters read "Helix for AROS starts language servers only" |
+| 0012 | revision 5 | with the Unix path profile a typed `Work:a.rs` and the same file found from the current directory are one document; host test |
+| 0013 | revision 5 | the build without language servers refuses every program itself: std on ABIv1 now starts them; `%sh{}` and a clipboard command are refused on all AROS builds |
 
 Not taken from the bridge: owner service, forced stop (v1 only, need a
 patched posixc 0.47), non-blocking pipe IO (AROS One rejects O_NONBLOCK),

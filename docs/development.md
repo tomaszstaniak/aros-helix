@@ -1,6 +1,6 @@
 ---
 type: guide
-updated: 2026-10-19
+updated: 2027-01-01
 ---
 
 # Development
@@ -10,9 +10,8 @@ updated: 2026-10-19
 | Target | State |
 |---|---|
 | x86_64 ABIv11 (AROS One 1.3), `aros-x86_64-abiv11-pc` | built and run |
-| x86_64 mainline (ABIv1), `aros-x86_64-abiv1-pc` | built and run (nightly 20261113) |
-| Raspberry Pi, AArch64 mainline (ABIv1), `aros-aarch64-abiv1-raspi` | built and run under QEMU raspi3b (nightly 20261110) |
-| aarch64 | not built |
+| x86_64 mainline (ABIv1), `aros-x86_64-abiv1-pc` | built and run (nightly 20261226) |
+| Raspberry Pi, AArch64 mainline (ABIv1), `aros-aarch64-abiv1-raspi` | built and run under QEMU raspi3b (nightly 20261228) |
 
 ABIv11 comes first because the terminal (Limpet) and the Rust environment are
 verified there. Mainline needs its own SDK, toolchain and test run.
@@ -29,7 +28,10 @@ verified there. Mainline needs its own SDK, toolchain and test run.
       AROS_RUST_BASE=nightly rust-aros/std-groundwork/std-patch/make-std-toolchain.sh \
           /new/sysroot aros-helix
 
-  It requires `rustc 1.100.0-nightly (0dfb098f3 2026-08-31)` as the base.
+  That is for ABIv11, with `rustc 1.100.0-nightly (0dfb098f3 2026-08-31)` as
+  the base. The mainline targets use a newer rust-aros, its common toolchain
+  (`tools/common-sysroot.py`) and `rustc 1.101.0-nightly (c980177d8
+  2026-11-06)`: see `rust-aros-abiv1` and `rust-toolchain-abiv1` there.
 - Python 3.11 or later, Git, and the crates in Cargo's cache: run
   `cargo fetch` once in `work/helix`.
 
@@ -52,9 +54,11 @@ paths. Every key can also be given as an environment variable; run
 
 For mainline add `--target aros-x86_64-abiv1-pc` to `config`, `build`,
 `package` and `promote`. Its compiler, SDK, toolchain and rust-aros commit go
-under `"targets": {"aros-x86_64-abiv1-pc": {...}}` in `local.json`. It needs a
-rust-aros commit whose libc-aros has the 168-byte `pthread_attr_t` (43b3798
-or later) and links the SDK's own libpthread.
+under `"targets": {"aros-x86_64-abiv1-pc": {...}}` in `local.json`. It
+links the SDK's own libpthread and needs an SDK of 2026-11-24 or later for the
+current `struct Task`. Both mainline targets are built with the Unix path
+profile of rust-aros (`aros_paths="unix"`, linked with `-nix`); `build` takes
+the flags from rust-aros's `tools/cargo_flags.py` and checks the linked program.
 
 Both targets' toolchains need std from rust-aros's `patch-std.py` with step
 9g (321495a): on AROS `std::env::home_dir()` uses `HOME` only. Without it,
@@ -109,7 +113,10 @@ same profile instead.
 main task), `getrandom_backend="custom"` (Helix supplies it on AROS) and
 `tokio_unstable` (from Helix's own configuration, which the build replaces). The
 patched crates replace the registry ones with `patch.crates-io`. The C parts
-(tree-sitter's runtime, the grammars) are built without PIC.
+(tree-sitter's runtime, the grammars) are built without PIC. A call to an
+undeclared function, or an integer used as a pointer, is an error in all of
+them: `_GNU_SOURCE` is defined because the SDKs declare `fdopen` only then, and
+an undeclared `fdopen` would return a pointer cut to 32 bits.
 
 ## Tests
 
@@ -127,7 +134,8 @@ On AROS, `experiments/term-probe` shows what the terminal layer reports and
 Iteration 3 uses the base Helix series plus every patch in
 `patches/helix-lsp-experimental/series`; the directory name is historical.
 See its README for applying the series. Build with `--lsp-experimental`
-and package with `--lsp-experimental --iteration 3 --server <record.json>`.
+and package with `--lsp-experimental --server <record.json>` (release aros3 was
+packaged by the script of its own tag).
 The release includes a supplementary source snapshot of the wat_server port
 and libc/std patches from rust-aros revision 6dca821, because that revision's
 full local history includes private evidence and is not published wholesale.
@@ -142,13 +150,14 @@ a toolchain made by its `tools/common-sysroot.py`). Name the Pi SDK's
 `aarch64-aros-gcc` driver (Clang) as `aros_gcc` under
 `"targets": {"aros-aarch64-abiv1-raspi": {...}}`. That toolchain has no
 unwinder library, so the build uses `panic=abort`; the script wraps the
-compiler to drop the `--target` argument cc-rs derives, and defines
-`_GNU_SOURCE` for tree-sitter's C sources (the SDK declares `fdopen` only
-then). Package without `--lsp-experimental`: mainline builds start no
+compiler to drop the `--target` argument cc-rs derives. Package without `--lsp-experimental`: mainline builds start no
 language server.
 
     python3 scripts/hx.py build --target aros-aarch64-abiv1-raspi
-    python3 scripts/hx.py package --target aros-aarch64-abiv1-raspi --iteration N
+    python3 scripts/hx.py package --target aros-aarch64-abiv1-raspi --revision N
+
+`package --revision N` writes `Helix-<version>-r<N>-<target>.zip` with its apkg
+manifest to `dist/`; `--draft` writes to the build directory instead, for tests.
 
 On mainline x86_64, when the GCC build tree named by `gcc_build` is gone, the
 unwinder object rebuilt earlier for the same libgcc is reused from the build

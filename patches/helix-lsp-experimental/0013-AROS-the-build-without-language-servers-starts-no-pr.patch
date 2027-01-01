@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tomaszstaniak <68373859+tomaszstaniak@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 11:13:12 +0100
+Subject: [PATCH 13/13] AROS: the build without language servers starts no
+ program
+
+Problem: this build relied on std::process reporting Unsupported on ABIv1.
+Current rust-aros runs commands through the AROS Shell, so `:sh`, `:pipe`
+and formatters started programs, which has not been qualified and which the
+documentation rules out.
+Change: helix_stdx::process::Command::spawn refuses every program unless the
+build has the experimental language server support; %sh{} and a configured
+clipboard command, which use std::process directly, are refused on AROS too.
+Repository: helix-editor/helix
+Base: a05c151bb6e8e9c65ec390b0ae2afe7a5efd619b (tag 25.07.1)
+Author: tomaszstaniak
+Date: 2027-01-01
+Platform scope: target_os = "aros" without aros_lsp_cooperative (ABIv1 x86_64
+and Raspberry Pi); on ABIv11 only
+%sh{} and the clipboard command change.
+Upstream status: local-only (not submitted).
+Verification: `:sh` in the guest reports the refusal.
+---
+ helix-stdx/src/process.rs   | 24 ++++++++++++++++++------
+ helix-view/src/clipboard.rs |  3 +++
+ helix-view/src/expansion.rs |  3 +++
+ 3 files changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/helix-stdx/src/process.rs b/helix-stdx/src/process.rs
+index 27ffe70467b4f9358346c02f4959e07a4f250ff8..071d9971ce2ccb8b47dd078f7793929d2e68c82c 100644
+--- a/helix-stdx/src/process.rs
++++ b/helix-stdx/src/process.rs
+@@ -21,6 +21,16 @@ pub fn children_still_running() -> usize {
+     STILL_RUNNING.load(std::sync::atomic::Ordering::SeqCst)
+ }
+ 
++/// Fails on AROS, where Helix starts no programs of its own accord: `%sh{}`, a
++/// clipboard command and everything else that uses `std::process` directly.
++pub fn ensure_programs_start() -> io::Result<()> {
++    if cfg!(target_os = "aros") {
++        return Err(io::Error::new(io::ErrorKind::Unsupported,
++            "Helix for AROS does not start other programs"));
++    }
++    Ok(())
++}
++
+ #[derive(Debug)]
+ pub struct Command {
+     inner: std::process::Command,
+@@ -51,13 +61,12 @@ pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
+     /// adapters keep reporting `Unsupported`.
+     pub fn language_server(&mut self) -> &mut Self { self.language_server = true; self }
+     pub fn spawn(&mut self) -> io::Result<Child> {
+-        // Fail before creating an unmanageable persistent server. This is a
+-        // profile qualification guard, not detection of capability by CPU.
++        // Without the experimental LSP support nothing is started. Refused here:
++        // since rust-aros runs commands through the AROS Shell, std no longer
++        // reports Unsupported itself, and programs started by Helix have not
++        // been qualified with it.
+         #[cfg(all(target_os = "aros", not(aros_lsp_cooperative)))]
+-        if self.kill_on_drop {
+-            return Err(io::Error::new(io::ErrorKind::Unsupported,
+-                "AROS kill-on-drop is unqualified: posixc kill returns ENOSYS"));
+-        }
++        return Err(ensure_programs_start().unwrap_err());
+         // The experimental LSP build starts language servers only. A server
+         // cannot be killed on AROS (posixc kill returns ENOSYS): dropping one
+         // that has not exited only waits for it.
+@@ -66,6 +75,8 @@ pub fn spawn(&mut self) -> io::Result<Child> {
+             return Err(io::Error::new(io::ErrorKind::Unsupported,
+                 "Helix for AROS starts language servers only"));
+         }
++        #[cfg(not(all(target_os = "aros", not(aros_lsp_cooperative))))]
++        {
+         let mut inner = self.inner.spawn()?;
+         let ended = Arc::new(AtomicBool::new(false));
+         Ok(Child {
+@@ -74,6 +85,7 @@ pub fn spawn(&mut self) -> io::Result<Child> {
+             stderr: inner.stderr.take().map(|p| ChildStderr(pipe_file(p))),
+             inner: Some(inner), kill_on_drop: self.kill_on_drop,
+         })
++        }
+     }
+     pub async fn output(&mut self) -> io::Result<Output> {
+         // Match Tokio output(): capture outputs without overriding configured stdin.
+diff --git a/helix-view/src/clipboard.rs b/helix-view/src/clipboard.rs
+index 1cf633487af89dca54e46ea8eda2dffd145d42d8..fb4f3154828142459db62886be00d48dabfc32ab 100644
+--- a/helix-view/src/clipboard.rs
++++ b/helix-view/src/clipboard.rs
+@@ -445,6 +445,9 @@ fn execute_command(
+         use std::io::Write;
+         use std::process::{Command, Stdio};
+ 
++        #[cfg(target_os = "aros")]
++        helix_stdx::process::ensure_programs_start()?;
++
+         let stdin = input.map(|_| Stdio::piped()).unwrap_or_else(Stdio::null);
+         let stdout = pipe_output.then(Stdio::piped).unwrap_or_else(Stdio::null);
+ 
+diff --git a/helix-view/src/expansion.rs b/helix-view/src/expansion.rs
+index b81166ededc0af2077be7138f851a3255ab55ce0..3da0dfecddeb098a7854f2ab965a8c6bbaa7ec68 100644
+--- a/helix-view/src/expansion.rs
++++ b/helix-view/src/expansion.rs
+@@ -123,6 +123,9 @@ pub fn expand<'a>(editor: &Editor, token: Token<'a>) -> Result<Cow<'a, str>> {
+ pub fn expand_shell<'a>(editor: &Editor, content: Cow<'a, str>) -> Result<Cow<'a, str>> {
+     use std::process::{Command, Stdio};
+ 
++    #[cfg(target_os = "aros")]
++    helix_stdx::process::ensure_programs_start()?;
++
+     // Recursively expand the expansion's content before executing the shell command.
+     let content = expand_inner(editor, content)?;
+ 

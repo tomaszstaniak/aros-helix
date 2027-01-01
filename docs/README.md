@@ -1,4 +1,59 @@
-[Download aros3](https://github.com/tomaszstaniak/aros-helix/releases/tag/aros3).
+# Using Helix on AROS
+
+- Mainline AROS (ABIv1) on x86_64 and the Raspberry Pi: revision 5, described
+  next. Download: [v25.07.1-r5](https://github.com/tomaszstaniak/aros-helix/releases/tag/v25.07.1-r5).
+- ABIv11 distributions: [aros3](#helix-25071-for-aros-port-iteration-3), which
+  also starts a language server. Download: [aros3](https://github.com/tomaszstaniak/aros-helix/releases/tag/aros3).
+
+# Helix 25.07.1 revision 5, mainline AROS
+
+It is an early version: use it on files you have copies of.
+
+## Requirements
+- An AROS nightly build of 2026-11-24 or later.
+- [Limpet](https://github.com/tomaszstaniak/limpet/releases) 0.16.3 or later.
+  Start Helix in a Limpet window: the standard Shell window cannot display it.
+- About 45 MB of disk space.
+
+## Installing
+With apkg, which also installs Limpet when it is missing:
+
+    apkg install helix --yes
+
+Helix is then in SYS:Packages/helix. PkgManager installs it too; it offers
+Open folder and no Run, because Helix has to be started from Limpet.
+
+Without apkg, unpack the archive, for example to SYS:, which gives the drawer
+SYS:Helix. Mainline AROS does not come with UnZip: without it, unpack the
+archive on another computer and copy the Helix drawer.
+
+To call Helix as hx from any Shell, add its drawer to S:User-Startup, one of:
+
+    Path SYS:Packages/helix ADD
+    Path SYS:Helix ADD
+
+## Using
+In a Limpet window:
+
+    hx notes.txt          edit a file
+    hx --tutor            the tutorial
+
+Quit with :q, or :wq to save first; :q! quits without saving. Settings
+(config.toml, languages.toml, your own themes) go to ENVARC:helix, the log to
+T:helix/helix.log.
+
+## Limitations
+- No language servers, formatter programs, :sh, :pipe, %sh{} or debug
+  adapters: Helix reports that the program was not started.
+- Two names for one place, such as RAM: and RAM Disk:, or an assign and the
+  drawer it stands for, are two files to Helix. Open a file under one name
+  only.
+- Syntax highlighting for Rust and WebAssembly text only. Large Rust files open
+  without highlighting.
+- No system clipboard (yank and paste work inside Helix).
+- Raspberry Pi: after an internal error (a panic) the window may be left in the
+  editor's screen mode; close the Limpet window. Tested under QEMU's Raspberry
+  Pi model, not on a real one.
 
 # Helix 25.07.1 for AROS, port iteration 3
 
